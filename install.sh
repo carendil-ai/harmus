@@ -47,7 +47,7 @@ command -v git >/dev/null 2>&1 || die "git is required. Install it first: https:
 
 if ! command -v bun >/dev/null 2>&1; then
 	say "installing Bun (the TypeScript runtime harmus runs on)…"
-	curl -fsSL https://bun.sh/install | sh
+	curl -fsSL https://bun.sh/install | bash
 	# pick it up in this shell
 	BUN_DIR="$HOME/.bun/bin"
 	export PATH="$BUN_DIR:$PATH"
