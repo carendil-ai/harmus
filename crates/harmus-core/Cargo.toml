@@ -1,0 +1,27 @@
+[package]
+name = "harmus-core"
+description = "Harmus agent core: the coding-agent engine (agent loop, tools, sessions, model providers), extracted from the upstream coding-agent package and rebuilt in Rust."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+name = "harmus_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "harmus-core"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2", features = ["json"] }
+ignore = "0.4"
+globset = "0.4"
+regex = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

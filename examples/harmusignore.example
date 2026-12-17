@@ -1,0 +1,19 @@
+# Example: .harmusignore
+
+Gitignore syntax. Applied by the search tools (glob, grep, ls) together
+with .gitignore; the patterns are also shown to the model in the system
+prompt.
+
+---
+
+dist/
+build/
+target/
+coverage/
+*.log
+.env
+.env.*
+secrets/
+*.pem
+node_modules/
+.harmus/sessions/

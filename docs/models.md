@@ -1,0 +1,104 @@
+# Models
+
+Harmus talks to **every kind of model**: hosted APIs, aggregators, custom
+endpoints, and local runtimes.
+
+## Model ids
+
+A model id is `provider/model`:
+
+```
+anthropic/claude-sonnet-4-5-20250929
+openai/gpt-5.1
+google/gemini-2.5-pro
+openrouter/anthropic/claude-sonnet-4-5     ← provider + the rest verbatim
+groq/llama-3.3-70b-versatile
+ollama/llama3.3                             ← local
+local/qwen2.5-7b-instruct                   ← LM Studio / llama.cpp
+```
+
+Bare names (no slash) resolve through the default provider.
+
+## Resolution order
+
+1. `--model` flag (any command)
+2. `HARMUS_MODEL` environment variable
+3. project `.harmus/settings.json` → `"model"`
+4. global `~/.harmus/config.json` → `"model"`
+5. auto-detect: the first API key present (`ANTHROPIC_API_KEY`,
+   `OPENAI_API_KEY`, …) picks a provider; if none, a reachable local
+   runtime (Ollama at 11434, LM Studio at 1234) is used.
+
+## API keys
+
+Each provider reads its standard env var, plus an `HARMUS_`-prefixed alias:
+
+| Provider | Key | Alias |
+| --- | --- | --- |
+| anthropic | `ANTHROPIC_API_KEY` | `HARMUS_ANTHROPIC_API_KEY` |
+| openai | `OPENAI_API_KEY` | `HARMUS_OPENAI_API_KEY` |
+| google | `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) | `HARMUS_GEMINI_API_KEY` |
+| openrouter | `OPENROUTER_API_KEY` | `HARMUS_OPENROUTER_API_KEY` |
+| groq | `GROQ_API_KEY` | `HARMUS_GROQ_API_KEY` |
+| deepseek | `DEEPSEEK_API_KEY` | `HARMUS_DEEPSEEK_API_KEY` |
+| mistral | `MISTRAL_API_KEY` | `HARMUS_MISTRAL_API_KEY` |
+| xai | `XAI_API_KEY` | `HARMUS_XAI_API_KEY` |
+| together | `TOGETHER_API_KEY` | `HARMUS_TOGETHER_API_KEY` |
+| fireworks | `FIREWORKS_API_KEY` | `HARMUS_FIREWORKS_API_KEY` |
+
+Keys can also live in config files (see below).
+
+## Local models
+
+- **Ollama** — `http://localhost:11434/v1` (honors `OLLAMA_HOST`).
+  `harmus models` lists installed models live from `/api/tags`-backed
+  `/v1/models`.
+- **LM Studio / llama.cpp / vLLM / LiteLLM** — the `local` provider points
+  at `http://localhost:1234/v1` by default; override with
+  `HARMUS_LOCAL_BASE_URL` or config.
+- No key required; model ids come back live.
+
+```sh
+harmus models local        # local models only
+harmus tui --model ollama/llama3.3
+```
+
+## Custom providers
+
+Any OpenAI-compatible endpoint, in `.harmus/settings.json` (project) or
+`~/.harmus/config.json` (global):
+
+```json
+{
+	"providers": {
+		"my-host": {
+			"baseUrl": "https://my-gateway.example.internal/v1",
+			"apiKey": "…",
+			"kind": "openai"
+		},
+		"ollama": { "baseUrl": "http://gpu-box.lan:11434/v1" }
+	}
+}
+```
+
+Then `--model my-host/some-model` works everywhere.
+
+## Switching mid-session
+
+In the TUI: `/model ollama/llama3.3` switches without restarting the
+session. On the CLI: `--model` per invocation; `harmus models --set …`
+persists.
+
+## Offline testing
+
+The `mock` provider never touches the network:
+
+```sh
+harmus-core ask "hi" --model mock/echo       # streams text back
+harmus-core ask "hi" --model mock/tools      # runs a real bash tool round-trip
+harmus doctor                               # full self-test through the mock
+```
+
+Model catalog names reflect what was live at release time — providers
+add and retire models constantly; trust `harmus models` over any list
+printed in docs.

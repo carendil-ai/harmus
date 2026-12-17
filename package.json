@@ -1,0 +1,15 @@
+{
+	"name": "harmus-monorepo",
+	"private": true,
+	"type": "module",
+	"workspaces": ["packages/*"],
+	"scripts": {
+		"build": "bun run --filter='@carendil-ai/harmus' typecheck",
+		"test": "bun test",
+		"harmus": "bun packages/harmus/src/bin.ts"
+	},
+	"devDependencies": {
+		"bun-types": "1.3.14",
+		"typescript": "5.9.3"
+	}
+}

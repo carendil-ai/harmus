@@ -1,0 +1,239 @@
+<p align="center">
+  <h1 align="center">Harmus</h1>
+</p>
+
+<p align="center">
+  A terminal coding agent. Rust core, OpenTUI interface, TypeScript + Bun app layer.
+  <br />
+  Works with every major API provider and local model runtime.
+</p>
+
+<p align="center">
+  <a href="docs/architecture.md">Architecture</a> ·
+  <a href="docs/cli-reference.md">CLI Reference</a> ·
+  <a href="docs/models.md">Models</a> ·
+  <a href="docs/plugins.md">Plugins</a> ·
+  <a href="docs/context-files.md">Context Files</a>
+</p>
+
+<p align="center">
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg" /></a>
+  <img alt="Rust" src="https://img.shields.io/badge/core-Rust-orange.svg" />
+  <img alt="Bun" src="https://img.shields.io/badge/runtime-Bun-black.svg" />
+  <img alt="TypeScript" src="https://img.shields.io/badge/plugins-TypeScript-3178c6.svg" />
+</p>
+
+Harmus is a product of [Carendil](https://github.com/carendil-ai).
+
+## Install
+
+**Linux / macOS**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/carendil-ai/harmus/main/install.sh | sh
+```
+
+**Windows (PowerShell)**
+
+```powershell
+irm https://raw.githubusercontent.com/carendil-ai/harmus/main/install.ps1 | iex
+```
+
+Both installers set up Bun and the Rust toolchain if missing, build the Rust core and the OpenTUI interface, and put `harmus`, `harmus-core`, and `harmus-tui` on your `PATH` (inside `~/.harmus/bin`).
+
+<details>
+<summary><b>Build from source</b></summary>
+
+<br />
+
+```sh
+git clone https://github.com/carendil-ai/harmus
+cd harmus
+sh install.sh --src "$(pwd)"   # build in place
+```
+
+</details>
+
+## Quick start
+
+```sh
+harmus init                    # scaffold harmus.md, .harmus/, .harmusignore
+harmus models                  # browse the model catalog (API + local)
+harmus models --set ollama/llama3.3
+harmus                         # launch the interactive TUI
+harmus ask "summarize this repo"   # or run a one-shot task
+```
+
+## What is Harmus?
+
+Harmus is a coding agent that lives in your terminal. It reads, writes, and edits files, runs shell commands, searches your codebase, and keeps a transcript of every session, using whichever model you choose.
+
+It is built as three layers, each in the language best suited to the job:
+
+| Layer | Language | Role |
+| --- | --- | --- |
+| [`crates/harmus-core`](crates/harmus-core) | Rust | The agent engine: agent loop, tools (`read` `write` `edit` `bash` `glob` `grep` `ls`), sessions, markdown context loading, `.harmusignore`, model providers |
+| [`crates/harmus-tui`](crates/harmus-tui) | Rust + OpenTUI | The interactive terminal interface |
+| [`packages/harmus`](packages/harmus) | TypeScript + Bun | The `harmus` CLI: command routing, configuration, plugin runtime, model catalog |
+
+The TypeScript layer talks to the Rust core over a JSON-RPC protocol on stdio, and the core calls back into TypeScript for plugin tools. Plugins run on Bun while the agent loop stays in Rust. See [docs/architecture.md](docs/architecture.md).
+
+## Models
+
+Use hosted APIs or run fully local.
+
+```sh
+harmus models                                  # grouped catalog: API + local
+harmus models --set ollama/llama3.3            # project default
+harmus models --set-global anthropic/claude-sonnet-4-5-20250929
+```
+
+**API providers**
+
+Anthropic, OpenAI, Google Gemini, OpenRouter, Groq, DeepSeek, Mistral, xAI, Together, and Fireworks, plus any OpenAI-compatible custom endpoint via `providers.<name>.baseUrl`.
+
+**Local runtimes**
+
+Ollama, LM Studio, and llama.cpp, auto-detected at `localhost:11434` / `localhost:1234` (or `OLLAMA_HOST`).
+
+**API keys**
+
+| Provider | Environment variable |
+| --- | --- |
+| Anthropic | `ANTHROPIC_API_KEY` |
+| OpenAI | `OPENAI_API_KEY` |
+| Google Gemini | `GEMINI_API_KEY` |
+| Groq | `GROQ_API_KEY` |
+| DeepSeek | `DEEPSEEK_API_KEY` |
+| Mistral | `MISTRAL_API_KEY` |
+| xAI | `XAI_API_KEY` |
+| OpenRouter | `OPENROUTER_API_KEY` |
+
+Each variable also has an `HARMUS_`-prefixed alias (for example `HARMUS_ANTHROPIC_API_KEY`).
+
+**Model resolution order**
+
+`--model` flag → `HARMUS_MODEL` → project settings → global config → auto-detect
+
+Full details in [docs/models.md](docs/models.md).
+
+## Context files
+
+`harmus.md` is the Harmus context file: project instructions loaded into every session. Harmus also loads other well-known markdown files automatically.
+
+| Source | Files |
+| --- | --- |
+| Harmus | `harmus.md`, `harmus.override.md`, `harmus.local.md` |
+| Project docs (case-insensitive) | `AGENTS.md`, `SKILLS.md`, `PLUGINS.md`, `TEAM.md`, `TOOLS.md`, `REVIEW.md`, `TESTING.md`, `SECURITY.md`, `README.md` |
+| Directories | everything under `.harmus/context/`, `.harmus/agents/`, `.harmus/skills/` |
+| Global | `~/.harmus/harmus.md` |
+| Parents | ancestor `harmus.md` / `AGENTS.md` files, root → cwd, deduplicated |
+
+```sh
+harmus init       # scaffold harmus.md, .harmus/, .harmusignore
+harmus context    # show exactly what is loaded, and why
+```
+
+See [docs/context-files.md](docs/context-files.md).
+
+## Project directory
+
+The `.harmus/` directory is Harmus's project home:
+
+```
+.harmus/
+├── settings.json     # model, provider overrides, confirmBash, maxTurns
+├── sessions/         # JSONL transcripts of every session
+├── context/          # extra markdown injected into the system prompt
+├── agents/           # agent notes (.md)
+├── skills/           # skill docs (.md)
+└── plugins/          # local plugins (TypeScript)
+```
+
+`.harmusignore` uses gitignore syntax and keeps paths out of the search tools (`glob`, `grep`, `ls`). It is applied together with `.gitignore`.
+
+```gitignore
+dist/
+*.log
+secrets/
+```
+
+## Plugins
+
+Plugins are TypeScript modules that run on Bun. A plugin can contribute:
+
+- **Tools** the model calls mid-task, executed in the plugin with results fed back into the agent loop
+- **Commands** you run from the terminal
+- **Hooks** that observe every event and session start
+
+```ts
+import { definePlugin, defineTool } from "@carendil-ai/harmus-plugin-sdk";
+
+const wordCount = defineTool({
+  name: "word_count",
+  description: "Count words, lines, and characters in text.",
+  inputSchema: {
+    type: "object",
+    properties: { text: { type: "string" } },
+    required: ["text"],
+  },
+  async execute(input) {
+    return { output: String(input.text.trim().split(/\s+/).length) };
+  },
+});
+
+export default definePlugin({
+  name: "word-count",
+  tools: [wordCount],
+});
+```
+
+```sh
+harmus plugins create my-plugin         # scaffold .harmus/plugins/my-plugin
+harmus plugins run my-plugin-cmd -- …   # run a plugin command
+harmus ask "..."                        # the model can now call word_count
+```
+
+The Plugin Development SDK ships in-repo at [`packages/harmus-plugin-sdk`](packages/harmus-plugin-sdk). See [docs/plugins.md](docs/plugins.md) and the complete example at [`examples/plugins/word-count`](examples/plugins/word-count).
+
+## CLI reference
+
+| Command | Description |
+| --- | --- |
+| `harmus` | Interactive TUI (OpenTUI) |
+| `harmus tui [--model id]` | Same, explicit; `--model` switches providers live |
+| `harmus ask\|run "task"` | One-shot request with the full loop, tools, and plugins |
+| `harmus models [--set id]` | Model catalog and selection |
+| `harmus init` | Scaffold `.harmus/`, `harmus.md`, `.harmusignore` |
+| `harmus context [--render]` | Show which markdown files load, and in what order |
+| `harmus sessions [show id]` | Saved sessions and transcripts |
+| `harmus plugins [create\|run]` | Plugin management |
+| `harmus config [get\|set]` | Settings (`~/.harmus/config.json`, `.harmus/settings.json`) |
+| `harmus doctor` | Environment check and offline self-test |
+| `harmus version` | Print the version |
+
+Details in [docs/cli-reference.md](docs/cli-reference.md).
+
+## Development
+
+```sh
+git clone https://github.com/carendil-ai/harmus && cd harmus
+bun install                                  # TypeScript dependencies
+sh scripts/fetch-opentui-native.sh           # OpenTUI native library
+cd crates && cargo build && cargo test       # Rust core (21 unit tests)
+bun test                                     # TypeScript tests
+```
+
+Run from a checkout without installing:
+
+```sh
+bun packages/harmus/src/bin.ts ask "read package.json and summarize" --model mock/echo
+```
+
+## License
+
+MIT © 2026 [Carendil](https://github.com/carendil-ai).
+
+The OpenTUI native library brings its own licenses (MIT, plus LGPL-2.1-or-later for its FFmpeg part). See the notices shipped inside `crates/opentui-native/` after fetching, and [docs/architecture.md](docs/architecture.md).
+
+Harmus is an independent project, built from scratch by Carendil. It is not affiliated with, endorsed by, or derived in any operational way from any other agent vendor.

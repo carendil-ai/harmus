@@ -1,0 +1,108 @@
+#!/usr/bin/env bun
+/**
+ * `harmus` — the CLI entrypoint. TypeScript, runs on Bun.
+ *
+ * Usage:
+ *   harmus                       interactive TUI (OpenTUI)
+ *   harmus tui [args]            same, explicit
+ *   harmus ask|run "task"        one-shot agent request (plugins active)
+ *   harmus models [list] [--set] model catalog + selection
+ *   harmus init                  scaffold .harmus/, harmus.md, .harmusignore
+ *   harmus context               list loaded markdown context files
+ *   harmus sessions [show <id>]  saved sessions
+ *   harmus plugins [create|run]  plugin management
+ *   harmus config [get|set]      settings
+ *   harmus doctor                environment self-test
+ *   harmus version
+ */
+
+import { VERSION, PRODUCT, VENDOR } from "./binaries.ts";
+import { cmdAsk, cmdRun } from "./cli/ask.ts";
+import { cmdTui } from "./cli/tui.ts";
+import { cmdModels, cmdModelsLocal } from "./cli/models.ts";
+import { cmdInit } from "./cli/init.ts";
+import { cmdContext, cmdSessions } from "./cli/context.ts";
+import { cmdPlugins } from "./cli/plugins.ts";
+import { cmdConfig } from "./cli/config.ts";
+import { cmdDoctor } from "./cli/doctor.ts";
+import { bold, dim, accent } from "./ansi.ts";
+
+const HELP = `${bold(`${PRODUCT} v${VERSION}`)} — ${dim(`a coding agent · by ${VENDOR}`)}
+${accent("USAGE")} harmus <command> [args]
+
+${accent("COMMANDS")}
+  ${" ".padEnd(2)}(no command)    interactive TUI (OpenTUI)
+  tui [args]         interactive TUI, passing args to harmus-tui
+  ask <prompt>       one-shot agent request — tools, context, plugins active
+  run <prompt>       alias of ask
+  models [filter]    list models (API + local); --set <id> / --set-global <id>
+  init               scaffold .harmus/, harmus.md, .harmusignore
+  context            list markdown context files (--render to print them)
+  sessions           list saved sessions; show <id> replays one
+  plugins            list plugins; create <name> scaffolds one; run <cmd>
+  config             show merged settings; get <key>; set <key> <value>
+  doctor             environment and self-test report
+  version            print the version
+
+${accent("MODEL")}
+  --model <id>       any command accepts --model (e.g. ollama/llama3.3,
+                     anthropic/claude-sonnet-4-5-20250929, openai/gpt-5.1)
+  env HARMUS_MODEL   persistent default
+  local models:      Ollama, LM Studio, llama.cpp — detected automatically
+
+${accent("MORE")}
+  docs:   https://harmus.dev        repo: github.com/carendil-ai/harmus
+  context files: harmus.md, AGENTS.md, SKILLS.md, .harmus/**/*.md
+  ignore file:   .harmusignore      agent dir: .harmus/ (global: ~/.harmus/)
+`;
+
+async function main(): Promise<number> {
+        const argv = process.argv.slice(2);
+        const [cmd, ...rest] = argv;
+
+        switch (cmd) {
+                case undefined:
+                case "tui":
+                        return cmdTui(rest);
+                case "ask":
+                case "run":
+                        return await cmdAsk(rest);
+                case "models": {
+                        if (rest[0] === "local") return await cmdModelsLocal();
+                        return await cmdModels(rest);
+                }
+                case "init":
+                        return cmdInit(rest);
+                case "context":
+                        return await cmdContext(rest);
+                case "sessions":
+                        return await cmdSessions(rest);
+                case "plugins":
+                        return await cmdPlugins(rest);
+                case "config":
+                        return await cmdConfig(rest);
+                case "doctor":
+                        return await cmdDoctor();
+                case "version":
+                case "--version":
+                case "-V":
+                        console.log(`${PRODUCT} v${VERSION} (harmus-cli on bun ${Bun.version}) — by ${VENDOR}`);
+                        return 0;
+                case "help":
+                case "--help":
+                case "-h":
+                        console.log(HELP);
+                        return 0;
+                default:
+                        console.error(`harmus: unknown command ${cmd}\n`);
+                        console.log(HELP);
+                        return 2;
+        }
+}
+
+main()
+        .then((code) => process.exit(code))
+        .catch((e) => {
+                console.error(`harmus: ${String(e)}`);
+                process.exit(1);
+        });

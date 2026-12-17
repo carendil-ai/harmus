@@ -1,0 +1,10 @@
+{
+	"name": "word-count",
+	"version": "0.1.0",
+	"type": "module",
+	"main": "index.ts",
+	"keywords": ["harmus-plugin"],
+	"dependencies": {
+		"@carendil-ai/harmus-plugin-sdk": "workspace:1.0.0"
+	}
+}

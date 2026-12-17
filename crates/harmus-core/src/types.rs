@@ -1,0 +1,162 @@
+//! Shared chat/agent types.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::fmt;
+
+/// Conversation roles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    User,
+    Assistant,
+}
+
+impl fmt::Display for Role {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Role::User => "user",
+            Role::Assistant => "assistant",
+        })
+    }
+}
+
+/// A block of message content. Tool results travel as user-side blocks;
+/// tool invocations as assistant-side blocks.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ContentBlock {
+    Text {
+        text: String,
+    },
+    ToolUse {
+        id: String,
+        name: String,
+        input: Value,
+    },
+    ToolResult {
+        tool_use_id: String,
+        /// Name of the tool that produced this result (Gemini's protocol
+        /// needs it; others key off tool_use_id).
+        #[serde(default)]
+        name: String,
+        content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        is_error: Option<bool>,
+    },
+}
+
+impl ContentBlock {
+    pub fn text(text: impl Into<String>) -> Self {
+        ContentBlock::Text { text: text.into() }
+    }
+
+    /// Plain-text rendering used when persisting to sessions and rendering
+    /// transcripts.
+    pub fn display(&self) -> String {
+        match self {
+            ContentBlock::Text { text } => text.clone(),
+            ContentBlock::ToolUse { name, input, .. } => {
+                format!("tool call `{name}` {input}")
+            }
+            ContentBlock::ToolResult { content, is_error, .. } => {
+                if is_error.unwrap_or(false) {
+                    format!("tool error: {content}")
+                } else {
+                    format!("tool result: {content}")
+                }
+            }
+        }
+    }
+}
+
+/// One message in a conversation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Message {
+    pub role: Role,
+    pub content: Vec<ContentBlock>,
+}
+
+impl Message {
+    pub fn user_text(text: impl Into<String>) -> Self {
+        Message { role: Role::User, content: vec![ContentBlock::text(text)] }
+    }
+    pub fn user_blocks(blocks: Vec<ContentBlock>) -> Self {
+        Message { role: Role::User, content: blocks }
+    }
+    pub fn assistant(content: Vec<ContentBlock>) -> Self {
+        Message { role: Role::Assistant, content }
+    }
+}
+
+/// A tool advertised to the model. `input_schema` is a JSON Schema object.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolSpec {
+    pub name: String,
+    pub description: String,
+    pub input_schema: Value,
+}
+
+/// A tool invocation the model produced.
+#[derive(Debug, Clone)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub input: Value,
+}
+
+/// Token usage for a request.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct Usage {
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+}
+
+impl Usage {
+    pub fn add(&mut self, other: Usage) {
+        self.input_tokens += other.input_tokens;
+        self.output_tokens += other.output_tokens;
+    }
+}
+
+/// Streaming events emitted while a provider streams a response.
+#[derive(Debug, Clone)]
+pub enum StreamEvent {
+    TextDelta(String),
+    Usage(Usage),
+}
+
+/// The finished assistant turn after streaming completes.
+#[derive(Debug, Clone, Default)]
+pub struct AssistantTurn {
+    pub text: String,
+    pub tool_calls: Vec<ToolCall>,
+    pub usage: Usage,
+}
+
+/// Whether a provider talks to a remote API or a local runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderKind {
+    Api,
+    Local,
+}
+
+/// A model a provider offers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelInfo {
+    /// Fully-qualified id: `provider/model`.
+    pub id: String,
+    pub provider: String,
+    /// Model name as passed to the provider.
+    pub model: String,
+    /// Human-readable name.
+    pub name: String,
+    pub kind: ProviderKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<bool>,
+}

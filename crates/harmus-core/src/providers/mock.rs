@@ -1,0 +1,117 @@
+//! The mock provider: deterministic, offline. Used by the test-suite and by
+//! `harmus doctor` to validate the whole agent loop without a model.
+
+use super::*;
+use crate::types::{ContentBlock, Message, ModelInfo, Role};
+use serde_json::json;
+use std::sync::atomic::AtomicBool;
+
+pub struct MockProvider {
+    pub model: String,
+}
+
+impl Provider for MockProvider {
+    fn id(&self) -> &str {
+        "mock"
+    }
+    fn api_base(&self) -> &str {
+        "mock://local"
+    }
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::Local
+    }
+
+    fn list_models(&self) -> Result<Vec<ModelInfo>, String> {
+        Ok(vec![
+            ModelInfo { id: "mock/echo".into(), provider: "mock".into(), model: "echo".into(), name: "echo (offline test model)".into(), kind: ProviderKind::Local, context: Some(8192), default: Some(true) },
+            ModelInfo { id: "mock/tools".into(), provider: "mock".into(), model: "tools".into(), name: "tools (offline, exercises built-in tools)".into(), kind: ProviderKind::Local, context: Some(8192), default: None },
+            ModelInfo { id: "mock/external".into(), provider: "mock".into(), model: "external".into(), name: "external (offline, exercises plugin tools)".into(), kind: ProviderKind::Local, context: Some(8192), default: None },
+        ])
+    }
+
+    fn chat(
+        &self,
+        req: &ChatRequest<'_>,
+        emit: &mut dyn FnMut(StreamEvent),
+        _cancel: &AtomicBool,
+    ) -> Result<AssistantTurn, String> {
+        let last_user_text: String = req
+            .messages
+            .iter()
+            .rev()
+            .find_map(|m| {
+                let is_user_text = m.role == Role::User && m.content.iter().any(|b| matches!(b, ContentBlock::Text { .. }));
+                is_user_text
+                    .then(|| {
+                        m.content
+                            .iter()
+                            .filter_map(|b| match b {
+                                ContentBlock::Text { text } => Some(text.clone()),
+                                _ => None,
+                            })
+                            .collect::<String>()
+                    })
+            })
+            .unwrap_or_default();
+
+        let last_is_tool_result = req
+            .messages
+            .last()
+            .map(|m: &Message| m.content.iter().any(|b| matches!(b, ContentBlock::ToolResult { .. })))
+            .unwrap_or(false);
+
+        let mut turn = AssistantTurn::default();
+        if self.model == "tools" && !last_is_tool_result && !last_user_text.trim().is_empty() {
+            // Exercise a tool call round-trip: run bash `echo`.
+            turn.tool_calls.push(crate::types::ToolCall {
+                id: "mock-1".into(),
+                name: "bash".into(),
+                input: json!({ "command": "echo hello-from-harmus-mock" }),
+            });
+            turn.text = "[mock] running a tool…".into();
+            emit(StreamEvent::TextDelta(turn.text.clone()));
+            turn.usage = crate::types::Usage { input_tokens: 10, output_tokens: 10 };
+            return Ok(turn);
+        }
+        if self.model == "external" && !last_is_tool_result && !last_user_text.trim().is_empty() {
+            // Exercise an external (plugin) tool round-trip: call the first
+            // non-built-in tool advertised in the request.
+            const BUILTIN: [&str; 7] = ["read", "write", "edit", "bash", "glob", "grep", "ls"];
+            if let Some(spec) = req.tools.iter().find(|t| !BUILTIN.contains(&t.name.as_str())) {
+                turn.tool_calls.push(crate::types::ToolCall {
+                    id: "mock-ext-1".into(),
+                    name: spec.name.clone(),
+                    input: json!({ "text": last_user_text.trim() }),
+                });
+                turn.text = format!("[mock] calling external tool {}…", spec.name);
+                emit(StreamEvent::TextDelta(turn.text.clone()));
+                turn.usage = crate::types::Usage { input_tokens: 10, output_tokens: 10 };
+                return Ok(turn);
+            }
+            turn.text = "[mock] no external tool available".into();
+            emit(StreamEvent::TextDelta(turn.text.clone()));
+            return Ok(turn);
+        }
+
+        let reply = if last_is_tool_result {
+            "mock turn complete: the tool ran.".to_string()
+        } else {
+            format!("mock echo: {}", last_user_text.trim())
+        };
+        for ch in reply.chars() {
+            emit(StreamEvent::TextDelta(ch.to_string()));
+        }
+        turn.text = reply;
+        turn.usage = crate::types::Usage { input_tokens: 8, output_tokens: 8 };
+        Ok(turn)
+    }
+}
+
+/// Register the mock provider for a resolved model id like `mock/echo`.
+pub fn try_instantiate_mock(model: &str) -> Option<Box<dyn Provider>> {
+    if model.starts_with("mock/") || model == "mock" {
+        Some(Box::new(MockProvider { model: model.trim_start_matches("mock/").to_string() }))
+    } else {
+        None
+    }
+}
