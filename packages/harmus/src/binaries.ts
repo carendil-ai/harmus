@@ -11,7 +11,7 @@ import { spawnSync } from "node:child_process";
 
 export const VERSION = "0.2.0";
 export const PRODUCT = "Harmus";
-export const VENDOR = "Carendil";
+export const VENDOR = "Harmus";
 
 function candidates(name: string): string[] {
 	const out: string[] = [];

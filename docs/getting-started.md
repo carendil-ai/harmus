@@ -7,13 +7,13 @@ Five minutes from zero to a running agent.
 **Linux / macOS**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/carendil-ai/harmus/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/harmusai/harmus/main/install.sh | sh
 ```
 
 **Windows (PowerShell)**
 
 ```powershell
-irm https://raw.githubusercontent.com/carendil-ai/harmus/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/harmusai/harmus/main/install.ps1 | iex
 ```
 
 The installer:
@@ -26,7 +26,7 @@ The installer:
 Building from a local checkout:
 
 ```sh
-git clone https://github.com/carendil-ai/harmus
+git clone https://github.com/harmusai/harmus
 cd harmus && sh install.sh --src "$(pwd)"
 ```
 

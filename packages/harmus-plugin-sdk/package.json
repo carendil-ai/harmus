@@ -1,7 +1,7 @@
 {
-	"name": "@carendil-ai/harmus-plugin-sdk",
+	"name": "@harmusai/harmus-plugin-sdk",
 	"version": "0.2.0",
-	"description": "Plugin development SDK for Harmus — types, helpers, and the plugin API surface. Harmus is a product of Carendil.",
+	"description": "Plugin development SDK for Harmus — types, helpers, and the plugin API surface.",
 	"type": "module",
 	"main": "./src/index.ts",
 	"types": "./src/index.ts",
@@ -10,6 +10,6 @@
 	},
 	"keywords": ["harmus", "plugin", "sdk", "agent", "cli"],
 	"license": "MIT",
-	"repository": "https://github.com/carendil-ai/harmus",
+	"repository": "https://github.com/harmusai/harmus",
 	"files": ["src", "README.md"]
 }

@@ -1,6 +1,6 @@
-# @carendil-ai/harmus-plugin-sdk
+# @harmusai/harmus-plugin-sdk
 
-The **Plugin Development SDK** for [Harmus](https://github.com/carendil-ai/harmus).
+The **Plugin Development SDK** for [Harmus](https://github.com/harmusai/harmus).
 
 Write Harmus plugins in TypeScript, run them on Bun. A plugin is a module
 whose default export (or `plugin` export) is a `HarmusPlugin` object:
@@ -14,7 +14,7 @@ harmus plugins create my-plugin     # scaffolds .harmus/plugins/my-plugin
 ```
 
 ```ts
-import { definePlugin, defineTool, textOutput } from "@carendil-ai/harmus-plugin-sdk";
+import { definePlugin, defineTool, textOutput } from "@harmusai/harmus-plugin-sdk";
 
 const summarize = defineTool({
 	name: "summarize_file",
@@ -53,7 +53,7 @@ plugin tools execute in Bun, results flow back into the Rust agent loop.
 ## Install (published usage)
 
 ```sh
-bun add @carendil-ai/harmus-plugin-sdk
+bun add @harmusai/harmus-plugin-sdk
 ```
 
 In the Harmus repository the SDK lives at `packages/harmus-plugin-sdk`;
@@ -61,4 +61,4 @@ local plugins get an automatic `node_modules` link to it.
 
 Docs: `docs/plugins.md` in the Harmus repository.
 
-MIT © 2026 Carendil.
+MIT © 2026 Harmus.

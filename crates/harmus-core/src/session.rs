@@ -103,7 +103,7 @@ impl Session {
             "model": model_id,
             "name": Value::Null,
             "version": crate::VERSION,
-            "product": format!("{} v{} by {}", crate::PRODUCT, crate::VERSION, crate::VENDOR),
+            "product": format!("{} v{}", crate::PRODUCT, crate::VERSION),
         });
         if let Ok(mut f) = std::fs::OpenOptions::new()
             .create(true)

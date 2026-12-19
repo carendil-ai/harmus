@@ -5,10 +5,10 @@
 # plugin SDK, into %USERPROFILE%\.harmus by default.
 #
 # Usage:
-#   irm https://raw.githubusercontent.com/carendil-ai/harmus/main/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/harmusai/harmus/main/install.ps1 | iex
 #
 # Options (set before invoking):
-#   $env:HARMUS_REPO     git repo     (default: carendil-ai/harmus)
+#   $env:HARMUS_REPO     git repo     (default: harmusai/harmus)
 #   $env:HARMUS_TAG       tag/branch   (default: main)
 #   $env:HARMUS_HOME      install root (default: ~\.harmus)
 #   $env:HARMUS_SRC_DIR   existing checkout to build from
@@ -16,7 +16,7 @@
 
 $ErrorActionPreference = "Stop"
 
-$Repo = if ($env:HARMUS_REPO) { $env:HARMUS_REPO } else { "carendil-ai/harmus" }
+$Repo = if ($env:HARMUS_REPO) { $env:HARMUS_REPO } else { "harmusai/harmus" }
 $Tag = if ($env:HARMUS_TAG) { $env:HARMUS_TAG } else { "main" }
 $HomeDir = if ($env:HARMUS_HOME) { $env:HARMUS_HOME } else { Join-Path $env:USERPROFILE ".harmus" }
 $SrcDir = if ($env:HARMUS_SRC_DIR) { $env:HARMUS_SRC_DIR } else { Join-Path $HomeDir "src" }
@@ -125,4 +125,4 @@ Write-Host "  2. harmus init              # scaffold .harmus, harmus.md, .harmus
 Write-Host "  3. harmus                   # the interactive TUI — or harmus ask '...'"
 Write-Host "  docs: docs\ in the repo · https://github.com/$Repo"
 Write-Host ""
-Say "Harmus — by Carendil"
+Say "Harmus"

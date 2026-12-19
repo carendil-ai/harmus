@@ -56,7 +56,7 @@ fn run(args: Vec<String>) -> i32 {
 
 fn print_help() {
     println!(
-        "harmus-core — the Harmus agent core (built by Carendil)
+        "harmus-core — the Harmus agent core
 
 USAGE:
   harmus-core rpc                                  run the stdio JSON-RPC server (used by the harmus CLI)
@@ -245,9 +245,8 @@ fn cmd_ask(args: &[String]) -> i32 {
 
     if !json_mode {
         eprintln!(
-            "# Harmus ({}) — {}, cwd {}{}",
+            "# Harmus ({}) — cwd {}{}",
             resolved.id(),
-            harmus_core::VENDOR,
             cwd.display(),
             if resume.is_some() {
                 format!(", resumed {}", session.id)
@@ -817,11 +816,7 @@ fn cmd_doctor(args: &[String]) -> i32 {
     let mut failures = 0;
 
     println!("Harmus doctor — core {}", harmus_core::VERSION);
-    println!(
-        "  product    : {} by {}",
-        harmus_core::PRODUCT,
-        harmus_core::VENDOR
-    );
+    println!("  product    : {}", harmus_core::PRODUCT);
     println!("  core       : OK (rust, this binary)");
     println!("  cwd        : {}", cwd.display());
     println!("  project    : {}", config.project_root.display());

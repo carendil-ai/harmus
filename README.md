@@ -23,20 +23,20 @@
   <img alt="TypeScript" src="https://img.shields.io/badge/plugins-TypeScript-3178c6.svg" />
 </p>
 
-Harmus is a product of [Carendil](https://github.com/carendil-ai).
+Harmus is an independent project.
 
 ## Install
 
 **Linux / macOS**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/carendil-ai/harmus/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/harmusai/harmus/main/install.sh | sh
 ```
 
 **Windows (PowerShell)**
 
 ```powershell
-irm https://raw.githubusercontent.com/carendil-ai/harmus/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/harmusai/harmus/main/install.ps1 | iex
 ```
 
 Both installers set up Bun and the Rust toolchain if missing, build the Rust core and the OpenTUI interface, and put `harmus`, `harmus-core`, and `harmus-tui` on your `PATH` (inside `~/.harmus/bin`).
@@ -47,7 +47,7 @@ Both installers set up Bun and the Rust toolchain if missing, build the Rust cor
 <br />
 
 ```sh
-git clone https://github.com/carendil-ai/harmus
+git clone https://github.com/harmusai/harmus
 cd harmus
 sh install.sh --src "$(pwd)"   # build in place
 ```
@@ -169,7 +169,7 @@ Plugins are TypeScript modules that run on Bun. A plugin can contribute:
 - **Hooks** that observe every event and session start
 
 ```ts
-import { definePlugin, defineTool } from "@carendil-ai/harmus-plugin-sdk";
+import { definePlugin, defineTool } from "@harmusai/harmus-plugin-sdk";
 
 const wordCount = defineTool({
   name: "word_count",
@@ -237,7 +237,7 @@ Details in [docs/cli-reference.md](docs/cli-reference.md).
 ## Development
 
 ```sh
-git clone https://github.com/carendil-ai/harmus && cd harmus
+git clone https://github.com/harmusai/harmus && cd harmus
 bun install                                  # TypeScript dependencies
 sh scripts/fetch-opentui-native.sh           # OpenTUI native library
 cd crates && cargo build && cargo test       # Rust core tests
@@ -252,8 +252,8 @@ bun packages/harmus/src/bin.ts ask "read package.json and summarize" --model moc
 
 ## License
 
-MIT © 2026 [Carendil](https://github.com/carendil-ai).
+MIT © 2026 Harmus.
 
 The OpenTUI native library brings its own licenses (MIT, plus LGPL-2.1-or-later for its FFmpeg part). See the notices shipped inside `crates/opentui-native/` after fetching, and [docs/architecture.md](docs/architecture.md).
 
-Harmus is an independent project, built from scratch by Carendil. It is not affiliated with, endorsed by, or derived in any operational way from any other agent vendor.
+Harmus is an independent project. It is not affiliated with, endorsed by, or derived in any operational way from any other agent vendor.
