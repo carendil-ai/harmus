@@ -2,7 +2,7 @@
 //!
 //! A split-footer transcript with markdown rendering, syntax highlighting,
 //! collapsible tool output, streaming status, input history, multiline
-//! input, and session management. Harmus is a product of Carendil.
+//! input, and session management. Harmus is an independent project.
 
 mod render;
 
@@ -247,7 +247,7 @@ fn main() -> opentui::Result<()> {
     {
         let session = session.borrow().clone();
         ui.info(format!(
-            "Harmus v{} — by Carendil · model {} · {}",
+            "Harmus v{} · model {} · {}",
             harmus_core::VERSION,
             session.model_id(),
             cwd.display()

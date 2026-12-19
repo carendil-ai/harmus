@@ -130,7 +130,7 @@ Initial release.
 
 **Plugins**
 - Plugin runtime on Bun supporting tools, commands, and hooks
-- Plugin Development SDK (`@carendil-ai/harmus-plugin-sdk`) with `definePlugin` and `defineTool`
+- Plugin Development SDK (`@harmusai/harmus-plugin-sdk`) with `definePlugin` and `defineTool`
 - `harmus plugins create` scaffolding
 - Example plugin: `examples/plugins/word-count`
 
@@ -142,4 +142,4 @@ Initial release.
 - README, architecture, models, context files, plugins, and CLI reference guides
 - `SECURITY.md`, `CONTRIBUTING.md`, and `AGENTS.md`
 
-[0.1.0]: https://github.com/carendil-ai/harmus/releases/tag/v0.1.0
+[0.1.0]: https://github.com/harmusai/harmus/releases/tag/v0.1.0

@@ -8,7 +8,7 @@
  */
 
 import { spawn } from "node:child_process";
-import type { CoreEvent as SdkCoreEvent } from "@carendil-ai/harmus-plugin-sdk";
+import type { CoreEvent as SdkCoreEvent } from "@harmusai/harmus-plugin-sdk";
 
 export type CoreEvent = SdkCoreEvent;
 

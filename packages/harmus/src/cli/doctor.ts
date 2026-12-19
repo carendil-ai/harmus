@@ -3,7 +3,7 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { VERSION, VENDOR, findBinary, findCore } from "../binaries.ts";
+import { VERSION, findBinary, findCore } from "../binaries.ts";
 import { discoverPluginReport } from "../plugins/loader.ts";
 import { globalConfigPath, readJson } from "../settings.ts";
 import { bold, dim, green, red, yellow } from "../ansi.ts";
@@ -16,7 +16,7 @@ export async function cmdDoctor(): Promise<number> {
                 if (!ok) failures++;
         };
 
-        console.log(bold(`Harmus doctor — v${VERSION} by ${VENDOR}`));
+        console.log(bold(`Harmus doctor — v${VERSION}`));
 
         const bun = spawnSync("bun", ["--version"], { encoding: "utf8" });
         check("bun", bun.status === 0, bun.status === 0 ? `v${bun.stdout.trim()}` : "missing — install: curl -fsSL https://bun.sh/install | bash");

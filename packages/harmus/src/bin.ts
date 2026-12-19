@@ -17,7 +17,7 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { VERSION, PRODUCT, VENDOR, findCore } from "./binaries.ts";
+import { VERSION, PRODUCT, findCore } from "./binaries.ts";
 import { cmdAsk, cmdRun } from "./cli/ask.ts";
 import { cmdTui } from "./cli/tui.ts";
 import { cmdModels, cmdModelsLocal } from "./cli/models.ts";
@@ -28,7 +28,7 @@ import { cmdConfig } from "./cli/config.ts";
 import { cmdDoctor } from "./cli/doctor.ts";
 import { bold, dim, accent } from "./ansi.ts";
 
-const HELP = `${bold(`${PRODUCT} v${VERSION}`)} — ${dim(`a coding agent · by ${VENDOR}`)}
+const HELP = `${bold(`${PRODUCT} v${VERSION}`)} — ${dim("a coding agent")}
 ${accent("USAGE")} harmus <command> [args]
 
 ${accent("COMMANDS")}
@@ -62,7 +62,7 @@ ${accent("MODEL")}
   local models:      Ollama, LM Studio, llama.cpp — detected automatically
 
 ${accent("MORE")}
-  docs:   https://harmus.dev        repo: github.com/carendil-ai/harmus
+  docs:   https://harmus.dev        repo: github.com/harmusai/harmus
   context files: harmus.md, AGENTS.md, SKILLS.md, .harmus/**/*.md
   ignore file:   .harmusignore      agent dir: .harmus/ (global: ~/.harmus/)
 `;
@@ -103,7 +103,7 @@ async function main(): Promise<number> {
                 case "version":
                 case "--version":
                 case "-V":
-                        console.log(`${PRODUCT} v${VERSION} (harmus-cli on bun ${Bun.version}) — by ${VENDOR}`);
+                        console.log(`${PRODUCT} v${VERSION} (harmus-cli on bun ${Bun.version})`);
                         return 0;
                 case "help":
                 case "--help":

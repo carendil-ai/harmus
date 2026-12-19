@@ -16,7 +16,7 @@ import { activate } from "../plugins/runtime.ts";
 import { bold, dim, green, red, yellow, accent } from "../ansi.ts";
 import { projectRoot } from "../settings.ts";
 
-const PLUGIN_TEMPLATE = `import { definePlugin, defineTool, defineCommand } from "@carendil-ai/harmus-plugin-sdk";
+const PLUGIN_TEMPLATE = `import { definePlugin, defineTool, defineCommand } from "@harmusai/harmus-plugin-sdk";
 
 /**
  * __NAME__ — a Harmus plugin.
@@ -66,7 +66,7 @@ const PLUGIN_PKG = (name: string) => `{
 	"main": "index.ts",
 	"keywords": ["harmus-plugin"],
 	"dependencies": {
-		"@carendil-ai/harmus-plugin-sdk": "workspace:0.2.0"
+		"@harmusai/harmus-plugin-sdk": "workspace:0.2.0"
 	}
 }
 `;

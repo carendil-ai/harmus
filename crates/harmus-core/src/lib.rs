@@ -6,7 +6,7 @@
 //! (`harmus.md` and friends), `.harmusignore`, and the model provider
 //! layer (local + API).
 //!
-//! Harmus is a product of Carendil.
+//! Harmus is an independent project.
 
 pub mod agent;
 pub mod compact;
@@ -35,6 +35,6 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Product display name.
 pub const PRODUCT: &str = "Harmus";
 /// Vendor.
-pub const VENDOR: &str = "Carendil";
+pub const VENDOR: &str = "Harmus";
 /// Agent directory name (project and global).
 pub const AGENT_DIR: &str = ".harmus";
