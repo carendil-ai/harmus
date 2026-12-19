@@ -4,78 +4,89 @@
 
 import { spawnSync } from "node:child_process";
 import { VERSION, VENDOR, findBinary, findCore } from "../binaries.ts";
-import { discoverPlugins } from "../plugins/loader.ts";
+import { discoverPluginReport } from "../plugins/loader.ts";
 import { globalConfigPath, readJson } from "../settings.ts";
 import { bold, dim, green, red, yellow } from "../ansi.ts";
 import { CoreBridge } from "../core-bridge.ts";
 
 export async function cmdDoctor(): Promise<number> {
-	let failures = 0;
-	const check = (label: string, ok: boolean, note = "") => {
-		console.log(`  ${ok ? green("✓") : red("✗")} ${label.padEnd(13)} ${dim(note)}`);
-		if (!ok) failures++;
-	};
+        let failures = 0;
+        const check = (label: string, ok: boolean, note = "") => {
+                console.log(`  ${ok ? green("✓") : red("✗")} ${label.padEnd(13)} ${dim(note)}`);
+                if (!ok) failures++;
+        };
 
-	console.log(bold(`Harmus doctor — v${VERSION} by ${VENDOR}`));
+        console.log(bold(`Harmus doctor — v${VERSION} by ${VENDOR}`));
 
-	// Bun
-	const bun = spawnSync("bun", ["--version"], { encoding: "utf8" });
-	check("bun", bun.status === 0, bun.status === 0 ? `v${bun.stdout.trim()}` : "missing — install: curl -fsSL https://bun.sh/install | bash");
+        const bun = spawnSync("bun", ["--version"], { encoding: "utf8" });
+        check("bun", bun.status === 0, bun.status === 0 ? `v${bun.stdout.trim()}` : "missing — install: curl -fsSL https://bun.sh/install | bash");
 
-	// Rust core
-	const core = findBinary("harmus-core");
-	check("harmus-core", !!core, core ?? "not found");
+        const core = findBinary("harmus-core");
+        check("harmus-core", !!core, core ?? "not found");
 
-	// TUI
-	const tui = findBinary("harmus-tui");
-	check("harmus-tui", !!tui, tui ?? "not found (interactive TUI unavailable; harmus ask still works)");
+        const tui = findBinary("harmus-tui");
+        check("harmus-tui", !!tui, tui ?? "not found (interactive TUI unavailable; harmus ask still works)");
 
-	// Config + model
-	const global = readJson(globalConfigPath());
-	console.log(`  ${dim(`config: ${globalConfigPath()} ${global.model ? `(model: ${global.model})` : "(no model set)"}`)}`);
+        const global = readJson(globalConfigPath());
+        console.log(`  ${dim(`config: ${globalConfigPath()} ${global.model ? `(model: ${global.model})` : "(no model set)"}`)}`);
 
-	if (core) {
-		const bridge = new CoreBridge(core, process.cwd());
-		await bridge.start();
-		const init = await bridge.request("initialize", { cwd: process.cwd() });
-		console.log(`  ${dim(`core: v${init.version} · agent dir ${init.agentDir} · protocol ${init.protocol}`)}`);
-		const model = await bridge.request("model.resolve", {}).catch(() => null);
-		check("model", !!model, model ? String(model.id) : "unresolved — run `harmus models` and set one");
-		const cfg = await bridge.request("config.get", { cwd: process.cwd() });
-		const locals = (cfg.providers ?? []).filter((p: any) => p.id === "ollama" || p.id === "local");
-		const ctx = await bridge.request("context.load", { cwd: process.cwd() });
-		console.log(`  ${dim(`context: ${(ctx.files ?? []).length} markdown file(s); project ${cfg.projectRoot}`)}`);
-		for (const p of locals) {
-			console.log(`  ${dim(`${p.id}: ${p.baseUrl}`)}`);
-		}
-		await bridge.shutdown();
+        if (core) {
+                const bridge = new CoreBridge(core, process.cwd());
+                await bridge.start();
+                const init = await bridge.request("initialize", { cwd: process.cwd() });
+                console.log(`  ${dim(`core: v${init.version} · agent dir ${init.agentDir} · protocol ${init.protocol}`)}`);
 
-		// Offline agent-loop self test through the mock provider.
-		const probe = spawnSync(core, ["ask", "self test", "--model", "mock/tools", "--json", "--cwd", process.cwd()], {
-			encoding: "utf8",
-			timeout: 60_000,
-		});
-		const loopOk = probe.status === 0 && probe.stdout.includes("done");
-		check("agent loop", loopOk, loopOk ? "tools + streaming verified offline" : probe.status === 0 ? probe.stdout.slice(0, 80) : "mock self-test failed");
-	}
+                const info = await bridge.request("model.info", {}).catch(() => null);
+                check("model", !!info, info ? `${info.id} (${info.contextWindow} ctx, tools ${info.tools ? "yes" : "no"})` : "unresolved — run `harmus models` and set one");
 
-	// Plugins
-	const plugins = await discoverPlugins(process.cwd());
-	if (plugins.length) {
-		console.log(`  ${green("✓")} plugins      ${dim(plugins.map((p) => p.plugin.name).join(", "))}`);
-		for (const p of plugins) {
-			if (!p.plugin.name) {
-				console.log(`  ${yellow("!")} ${p.dir} has no name`);
-			}
-		}
-	} else {
-		console.log(`  ${dim("plugins: none installed")}`);
-	}
+                const cfg = await bridge.request("config.get", { cwd: process.cwd() });
+                const locals = (cfg.providers ?? []).filter((p: any) => p.id === "ollama" || p.id === "local");
+                const ctx = await bridge.request("context.load", { cwd: process.cwd() });
+                const tools = await bridge.request("tools.list", {});
+                const git = await bridge.request("git.summary", { cwd: process.cwd() }).catch(() => null);
+                console.log(`  ${dim(`context: ${(ctx.files ?? []).length} markdown file(s); tools: ${(tools.tools ?? []).length}`)}`);
+                console.log(`  ${dim(`project: ${cfg.projectRoot} · compact at ${Math.round((cfg.context?.compactThreshold ?? 0.8) * 100)}%`)}`);
+                console.log(`  ${dim(`verify: ${(cfg.verify?.detected?.commands ?? []).join("; ") || "none detected"}`)}`);
+                console.log(`  ${dim(`tests: ${(cfg.verify?.detected?.testCommands ?? []).join("; ") || "none detected"}`)}`);
+                console.log(`  ${dim(`git: ${git?.summary ?? "not a repository"}`)}`);
+                for (const p of locals) {
+                        console.log(`  ${dim(`${p.id}: ${p.baseUrl}`)}`);
+                }
+                await bridge.shutdown();
 
-	if (failures > 0) {
-		console.log(`\n${red(`${failures} check(s) failed`)}`);
-		return 1;
-	}
-	console.log(`\n${green("all checks passed")}`);
-	return 0;
+                const probe = spawnSync(core, ["ask", "self test", "--model", "mock/tools", "--json", "--cwd", process.cwd()], {
+                        encoding: "utf8",
+                        timeout: 60_000,
+                });
+                const loopOk = probe.status === 0 && probe.stdout.includes("done");
+                check("agent loop", loopOk, loopOk ? "tools + streaming verified offline" : probe.status === 0 ? probe.stdout.slice(0, 80) : "mock self-test failed");
+
+                const plan = spawnSync(core, ["plan", "self test plan", "--model", "mock/plan", "--json", "--cwd", process.cwd()], {
+                        encoding: "utf8",
+                        timeout: 60_000,
+                });
+                const planOk = plan.status === 0 && plan.stdout.includes("\"type\":\"plan\"");
+                check("planning", planOk, planOk ? "plan mode verified offline" : "mock planning failed");
+        }
+
+        const plugins = await discoverPluginReport(process.cwd(), { includeDisabled: true });
+        const enabled = plugins.loaded.filter((p) => p.enabled);
+        const disabled = plugins.loaded.filter((p) => !p.enabled);
+        if (enabled.length) {
+                console.log(`  ${green("✓")} plugins      ${dim(enabled.map((p) => p.plugin.name).join(", "))}`);
+        } else {
+                console.log(`  ${dim("plugins: none enabled")}`);
+        }
+        if (disabled.length) console.log(`  ${dim(`plugins disabled: ${disabled.map((p) => p.plugin.name).join(", ")}`)}`);
+        for (const issue of plugins.issues) {
+                console.log(`  ${red("✗")} plugin      ${dim(`${issue.dir}: ${issue.errors.join("; ")}`)}`);
+                failures++;
+        }
+
+        if (failures > 0) {
+                console.log(`\n${red(`${failures} check(s) failed`)}`);
+                return 1;
+        }
+        console.log(`\n${green("all checks passed")}`);
+        return 0;
 }

@@ -24,12 +24,14 @@
  *
  * export default definePlugin({
  *   name: "word-count",
+ *   version: "0.1.0",
+ *   apiVersion: "1",
  *   tools: [wordCount],
  * });
  * ```
  */
 
-export const SDK_VERSION = "1.0.0";
+export const SDK_VERSION = "0.2.0";
 export const HARMUS_PRODUCT = "Harmus";
 export const HARMUS_VENDOR = "Carendil";
 
@@ -41,6 +43,19 @@ export interface InputSchema {
 	[k: string]: unknown;
 }
 
+/** What a plugin is allowed to touch. Defaults are conservative. */
+export interface PluginPermissions {
+	/** `none`, `read` (workspace read), or `workspace` (read/write). */
+	filesystem?: "none" | "read" | "workspace";
+	/** Whether the plugin expects to start processes. */
+	shell?: boolean;
+	/** Whether the plugin expects network access. */
+	network?: boolean;
+}
+
+/** Plugin configuration supplied by `.harmus/plugins.json`. */
+export type PluginConfig = Record<string, unknown>;
+
 /** Context passed to a tool execution. */
 export interface ToolContext {
 	/** Working directory of the session. */
@@ -51,6 +66,15 @@ export interface ToolContext {
 	session: { id: string; model: string };
 	/** Harmus environment values (HARMUS_*). */
 	env: Record<string, string>;
+	/** Plugin configuration from `.harmus/plugins.json`. */
+	config: PluginConfig;
+	/** Declared permissions, with defaults applied. */
+	permissions: Required<PluginPermissions>;
+	/**
+	 * Resolve a path against the workspace and enforce the plugin's
+	 * filesystem permission. Throws when the path is not allowed.
+	 */
+	resolvePath(path: string): string;
 }
 
 /** Result of a tool execution. */
@@ -90,9 +114,13 @@ export type CoreEvent =
 	| { type: "turn_start"; turn: number }
 	| { type: "text_delta"; text: string }
 	| { type: "tool_start"; name: string; input: Record<string, unknown> }
-	| { type: "tool_end"; name: string; output: string; error: boolean }
+	| { type: "tool_end"; name: string; output: string; error: boolean; durationMs?: number }
 	| { type: "turn_end"; turn: number }
-	| { type: "usage"; usage: { input_tokens: number; output_tokens: number } };
+	| { type: "usage"; usage: { input_tokens: number; output_tokens: number } }
+	| { type: "plan"; plan: unknown }
+	| { type: "compaction"; removed: number; kept: number; beforeTokens: number; afterTokens: number }
+	| { type: "verification"; ok: boolean; skipped: boolean; summary: string }
+	| { type: "notice"; text: string };
 
 /** Context given to plugin lifecycle hooks. */
 export interface PluginContext {
@@ -100,6 +128,10 @@ export interface PluginContext {
 	pluginDir: string;
 	cwd: string;
 	root: string;
+	/** Plugin configuration from `.harmus/plugins.json`. */
+	config: PluginConfig;
+	/** Declared permissions, with defaults applied. */
+	permissions: Required<PluginPermissions>;
 	/** Write a line to the user (respects quiet flags). */
 	log: (line: string) => void;
 }
@@ -108,8 +140,13 @@ export interface PluginContext {
 export interface HarmusPlugin {
 	/** Plugin name; defaults to the package/directory name. */
 	name: string;
+	/** Semantic version, e.g. `0.1.0`. Validated when present. */
 	version?: string;
+	/** Plugin API version. The current API is `1`. */
+	apiVersion?: "1";
 	description?: string;
+	/** What the plugin needs. Defaults: workspace files, no shell, no network. */
+	permissions?: PluginPermissions;
 	/** Tools the model can call. */
 	tools?: ToolDefinition[];
 	/** Commands the user can run. */
@@ -117,7 +154,9 @@ export interface HarmusPlugin {
 	/** Called once when the plugin loads. */
 	setup?: (ctx: PluginContext) => Promise<void> | void;
 	/** Called when a session starts (after context files load). */
-	onSessionStart?: (ctx: PluginContext & { session: { id: string; model: string } }) => Promise<void> | void;
+	onSessionStart?: (
+		ctx: PluginContext & { session: { id: string; model: string } },
+	) => Promise<void> | void;
 	/** Observes every streaming event of every turn. */
 	onEvent?: (event: CoreEvent, ctx: PluginContext) => Promise<void> | void;
 }

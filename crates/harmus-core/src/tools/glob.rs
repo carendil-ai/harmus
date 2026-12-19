@@ -32,7 +32,10 @@ impl Tool for GlobTool {
             return ToolResult::err("glob: missing required field `pattern`");
         };
         let root = match str_field(input, "path") {
-            Some(p) => resolve_path(&p, &ctx.cwd),
+            Some(p) => match ctx.resolve(&p) {
+                Ok(path) => path,
+                Err(e) => return ToolResult::err(format!("glob: {e}")),
+            },
             None => ctx.cwd.clone(),
         };
         if !root.is_dir() {
@@ -78,7 +81,10 @@ impl Tool for GlobTool {
         }
 
         if matched.is_empty() {
-            return ToolResult::ok(format!("No files matching `{pattern}` in {}", root.display()));
+            return ToolResult::ok(format!(
+                "No files matching `{pattern}` in {}",
+                root.display()
+            ));
         }
         let count = matched.len();
         let mut out = matched.join("\n");
@@ -119,7 +125,6 @@ fn split_pattern_root(root: &Path, pattern: &str) -> (std::path::PathBuf, String
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
 
     #[test]
     fn finds_nested_matches_and_respects_harmusignore() {
@@ -131,7 +136,7 @@ mod tests {
         std::fs::write(dir.join("dist/out.js"), "x").unwrap();
         std::fs::write(dir.join(".harmusignore"), "dist/\n").unwrap();
 
-        let c = ToolCtx { cwd: dir.clone(), root: dir.clone(), cancel: Arc::new(AtomicBool::new(false)), env: vec![] };
+        let c = ToolCtx::new(dir.clone(), dir.clone());
         let r = GlobTool.execute(&json!({ "pattern": "**/*.ts" }), &c);
         assert!(!r.error, "{}", r.output);
         assert!(r.output.contains("src/nested/a.ts"));

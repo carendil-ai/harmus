@@ -82,9 +82,31 @@ Harmus looks in:
 
 ```sh
 harmus plugins                          # list + capabilities
+harmus plugins info word-count          # metadata, permissions, config
+harmus plugins validate word-count      # validate without loading
+harmus plugins disable word-count       # hide from discovery
+harmus plugins enable word-count
+harmus plugins config word-count '{"max": 10}'
 harmus plugins create my-plugin         # scaffold .harmus/plugins/my-plugin
 harmus plugins run word-count -- "…"   # run a plugin command directly
 ```
+
+Validation checks the name, semver version, `apiVersion`, permissions,
+tool/command names, duplicate tool names, and collisions with built-ins.
+Invalid plugins are reported by `list` and `validate` and are never
+loaded into a session. Disabled plugins live in `.harmus/plugins.json`:
+
+```json
+{ "disabled": ["word-count"], "config": { "word-count": { "max": 10 } } }
+```
+
+Configuration is exposed to tools as `ctx.config`. `ctx.resolvePath()`
+resolves a path and throws when it escapes the workspace or violates the
+plugin's `filesystem` permission. The default permissions are workspace
+filesystem access, no shell, and no network. `filesystem` is enforced by
+`resolvePath`; `shell` and `network` are declared intent, surfaced by
+`harmus plugins info` (plugins run in the host process, so review plugin
+code before enabling it).
 
 `harmus plugins create` writes a working skeleton (tool + command +
 hooks) that imports the SDK. Local plugins get a `node_modules` link to
@@ -96,7 +118,8 @@ the SDK automatically, so no install step is needed inside the repo.
 export const SDK_VERSION: string;
 
 export interface HarmusPlugin {
-	name: string; version?: string; description?: string;
+	name: string; version?: string; apiVersion?: "1"; description?: string;
+	permissions?: PluginPermissions;
 	tools?: ToolDefinition[];
 	commands?: CommandDefinition[];
 	setup?(ctx: PluginContext): Promise<void> | void;
@@ -104,9 +127,24 @@ export interface HarmusPlugin {
 	onEvent?(event: CoreEvent, ctx: PluginContext): Promise<void> | void;
 }
 
+export interface PluginPermissions {
+	filesystem?: "none" | "read" | "workspace";
+	shell?: boolean;
+	network?: boolean;
+}
+
 export interface ToolDefinition {
 	name: string; description: string; inputSchema: InputSchema;
 	execute(input: Record<string, unknown>, ctx: ToolContext): Promise<ToolOutput> | ToolOutput;
+}
+
+export interface ToolContext {
+	cwd: string; root: string;
+	session: { id: string; model: string };
+	env: Record<string, string>;
+	config: Record<string, unknown>;
+	permissions: Required<PluginPermissions>;
+	resolvePath(path: string): string;
 }
 
 export interface CommandDefinition {
@@ -142,7 +180,8 @@ never break the agent loop.
 ## Rules and tips
 
 - Tool names are global across the session: don't collide with built-ins
-  (`read`, `write`, `edit`, `bash`, `glob`, `grep`, `ls`) — Harmus
+  (`read`, `write`, `edit`, `apply_patch`, `bash`, `glob`, `grep`, `ls`,
+  `git`, `diagnostics`, `find_symbol`, `test`) — Harmus
   rejects colliding tools at load time.
 - Tool outputs are model-facing text: return compact, structured data.
   Throw and it becomes an error result the model can recover from.

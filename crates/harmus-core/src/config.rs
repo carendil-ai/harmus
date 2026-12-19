@@ -14,6 +14,11 @@ pub struct ProviderProfile {
     pub base_url: Option<String>,
     pub api_key: Option<String>,
     pub kind: Option<String>,
+    /// `native` advertises tools to the model; `none` sends no tools.
+    pub tool_mode: Option<String>,
+    pub timeout_secs: Option<u64>,
+    /// Context window override for this provider's models.
+    pub context_window: Option<u64>,
 }
 
 /// A provider definition after config + env resolution.
@@ -24,29 +29,118 @@ pub struct ProviderDef {
     pub base_url: String,
     pub api_key: Option<String>,
     pub builtin: bool,
+    pub tool_mode: String,
+    pub timeout_secs: u64,
+}
+
+impl ProviderDef {
+    pub fn tools_enabled(&self) -> bool {
+        self.tool_mode != "none"
+    }
+}
+
+/// Verification policy: what to run after a turn that changed files.
+#[derive(Debug, Clone)]
+pub struct VerifySettings {
+    /// Run verification automatically when a turn changed files.
+    pub auto: bool,
+    /// Commands that override auto-detection for verification.
+    pub commands: Vec<String>,
+    /// Commands that override auto-detection for the `test` tool.
+    pub test_commands: Vec<String>,
+    /// Per-command timeout.
+    pub timeout_secs: u64,
+}
+
+impl Default for VerifySettings {
+    fn default() -> Self {
+        VerifySettings {
+            auto: true,
+            commands: Vec::new(),
+            test_commands: Vec::new(),
+            timeout_secs: 300,
+        }
+    }
 }
 
 /// Merged runtime configuration.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Config {
     pub model: Option<String>,
     pub default_provider: Option<String>,
     pub providers: BTreeMap<String, ProviderProfile>,
     /// Run `bash` tool calls only after user confirmation (TUI asks).
     pub confirm_bash: bool,
+    /// Allow destructive commands without an approval prompt.
+    pub allow_destructive: bool,
+    /// Allow filesystem tools to reach outside the workspace root.
+    pub allow_outside_workspace: bool,
     /// Hard cap on agent turns per request.
     pub max_turns: u32,
+    /// Abort when the model repeats the same tool call this many times.
+    pub max_repeated_calls: u32,
+    /// HTTP timeout for provider requests.
+    pub request_timeout_secs: u64,
+    /// Default timeout for `bash` tool calls.
+    pub bash_timeout_secs: u64,
+    /// `max_tokens` sent to providers.
+    pub max_output_tokens: u32,
+    /// Context window override (tokens); otherwise detected per model.
+    pub context_window: Option<u64>,
+    /// Compact history when it exceeds this fraction of the context window.
+    pub compact_threshold: f64,
+    /// Keep at least this many recent messages verbatim when compacting.
+    pub compact_keep_recent: usize,
+    /// Verification policy.
+    pub verify: VerifySettings,
     /// Project root (dir containing `.harmus`/`.harmusignore`/`.git`), else cwd.
     pub project_root: PathBuf,
 }
 
 pub const DEFAULT_MAX_TURNS: u32 = 48;
+pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 600;
+pub const DEFAULT_BASH_TIMEOUT_SECS: u64 = 120;
+pub const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 8192;
+pub const DEFAULT_CONTEXT_WINDOW: u64 = 128_000;
+pub const DEFAULT_COMPACT_THRESHOLD: f64 = 0.75;
+pub const DEFAULT_COMPACT_KEEP_RECENT: usize = 8;
+pub const DEFAULT_MAX_REPEATED_CALLS: u32 = 3;
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            model: None,
+            default_provider: None,
+            providers: BTreeMap::new(),
+            confirm_bash: false,
+            allow_destructive: false,
+            allow_outside_workspace: false,
+            max_turns: DEFAULT_MAX_TURNS,
+            max_repeated_calls: DEFAULT_MAX_REPEATED_CALLS,
+            request_timeout_secs: DEFAULT_REQUEST_TIMEOUT_SECS,
+            bash_timeout_secs: DEFAULT_BASH_TIMEOUT_SECS,
+            max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
+            context_window: None,
+            compact_threshold: DEFAULT_COMPACT_THRESHOLD,
+            compact_keep_recent: DEFAULT_COMPACT_KEEP_RECENT,
+            verify: VerifySettings::default(),
+            project_root: PathBuf::new(),
+        }
+    }
+}
 
 impl Config {
     /// Load and merge: global config, project settings, then env overrides.
     pub fn load(cwd: &Path) -> Config {
         let mut cfg = Config {
             max_turns: DEFAULT_MAX_TURNS,
+            max_repeated_calls: DEFAULT_MAX_REPEATED_CALLS,
+            request_timeout_secs: DEFAULT_REQUEST_TIMEOUT_SECS,
+            bash_timeout_secs: DEFAULT_BASH_TIMEOUT_SECS,
+            max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
+            compact_threshold: DEFAULT_COMPACT_THRESHOLD,
+            compact_keep_recent: DEFAULT_COMPACT_KEEP_RECENT,
+            verify: VerifySettings::default(),
             project_root: find_project_root(cwd),
             ..Config::default()
         };
@@ -63,10 +157,23 @@ impl Config {
         if let Some(p) = crate::util::env_prefixed("PROVIDER") {
             cfg.default_provider = Some(p);
         }
-        if let Ok(t) = std::env::var("HARMUS_MAX_TURNS") {
-            if let Ok(n) = t.parse::<u32>() {
-                cfg.max_turns = n;
-            }
+        if let Some(t) = parse_env_u64("HARMUS_MAX_TURNS") {
+            cfg.max_turns = t.min(10_000) as u32;
+        }
+        if let Some(t) = parse_env_u64("HARMUS_REQUEST_TIMEOUT") {
+            cfg.request_timeout_secs = t.clamp(5, 86_400);
+        }
+        if let Some(t) = parse_env_u64("HARMUS_BASH_TIMEOUT") {
+            cfg.bash_timeout_secs = t.clamp(1, 86_400);
+        }
+        if let Some(t) = parse_env_u64("HARMUS_CONTEXT_WINDOW") {
+            cfg.context_window = Some(t.max(1000));
+        }
+        if env_flag("HARMUS_ALLOW_OUTSIDE_WORKSPACE") {
+            cfg.allow_outside_workspace = true;
+        }
+        if env_flag("HARMUS_ALLOW_DESTRUCTIVE") {
+            cfg.allow_destructive = true;
         }
         cfg
     }
@@ -75,105 +182,122 @@ impl Config {
     pub fn provider_defs(&self) -> Vec<ProviderDef> {
         let mut out: Vec<ProviderDef> = Vec::new();
         let api_key = |env: &str, id: &str| -> Option<String> {
-            crate::util::env_prefixed(env).or_else(|| self.providers.get(id).and_then(|p| p.api_key.clone()))
+            crate::util::env_prefixed(env)
+                .or_else(|| self.providers.get(id).and_then(|p| p.api_key.clone()))
         };
         let custom = |id: &str| self.providers.get(id).cloned().unwrap_or_default();
+        let mut def = |id: &str, kind: &str, base_url: String, api_key: Option<String>| {
+            let profile = custom(id);
+            out.push(ProviderDef {
+                id: id.into(),
+                kind: kind.into(),
+                base_url,
+                api_key,
+                builtin: true,
+                tool_mode: profile.tool_mode.unwrap_or_else(|| "native".into()),
+                timeout_secs: profile.timeout_secs.unwrap_or(self.request_timeout_secs),
+            });
+        };
 
-        out.push(ProviderDef {
-            id: "anthropic".into(),
-            kind: "anthropic".into(),
-            base_url: api_key("ANTHROPIC_BASE_URL", "anthropic")
+        def(
+            "anthropic",
+            "anthropic",
+            crate::util::env_prefixed("ANTHROPIC_BASE_URL")
                 .or_else(|| custom("anthropic").base_url)
                 .unwrap_or_else(|| "https://api.anthropic.com".into()),
-            api_key: api_key("ANTHROPIC_API_KEY", "anthropic"),
-            builtin: true,
-        });
-        out.push(ProviderDef {
-            id: "openai".into(),
-            kind: "openai".into(),
-            base_url: api_key("OPENAI_BASE_URL", "openai")
+            api_key("ANTHROPIC_API_KEY", "anthropic"),
+        );
+        def(
+            "openai",
+            "openai",
+            crate::util::env_prefixed("OPENAI_BASE_URL")
                 .or_else(|| custom("openai").base_url)
                 .unwrap_or_else(|| "https://api.openai.com/v1".into()),
-            api_key: api_key("OPENAI_API_KEY", "openai"),
-            builtin: true,
-        });
-        out.push(ProviderDef {
-            id: "google".into(),
-            kind: "google".into(),
-            base_url: custom("google").base_url.unwrap_or_else(|| "https://generativelanguage.googleapis.com".into()),
-            api_key: api_key("GEMINI_API_KEY", "google")
+            api_key("OPENAI_API_KEY", "openai"),
+        );
+        def(
+            "google",
+            "google",
+            custom("google")
+                .base_url
+                .unwrap_or_else(|| "https://generativelanguage.googleapis.com".into()),
+            api_key("GEMINI_API_KEY", "google")
                 .or_else(|| crate::util::env_prefixed("GOOGLE_API_KEY"))
                 .or_else(|| custom("google").api_key),
-            builtin: true,
-        });
-        out.push(ProviderDef {
-            id: "openrouter".into(),
-            kind: "openai".into(),
-            base_url: custom("openrouter").base_url.unwrap_or_else(|| "https://openrouter.ai/api/v1".into()),
-            api_key: api_key("OPENROUTER_API_KEY", "openrouter"),
-            builtin: true,
-        });
-        out.push(ProviderDef {
-            id: "groq".into(),
-            kind: "openai".into(),
-            base_url: custom("groq").base_url.unwrap_or_else(|| "https://api.groq.com/openai/v1".into()),
-            api_key: api_key("GROQ_API_KEY", "groq"),
-            builtin: true,
-        });
-        out.push(ProviderDef {
-            id: "deepseek".into(),
-            kind: "openai".into(),
-            base_url: custom("deepseek").base_url.unwrap_or_else(|| "https://api.deepseek.com/v1".into()),
-            api_key: api_key("DEEPSEEK_API_KEY", "deepseek"),
-            builtin: true,
-        });
-        out.push(ProviderDef {
-            id: "mistral".into(),
-            kind: "openai".into(),
-            base_url: custom("mistral").base_url.unwrap_or_else(|| "https://api.mistral.ai/v1".into()),
-            api_key: api_key("MISTRAL_API_KEY", "mistral"),
-            builtin: true,
-        });
-        out.push(ProviderDef {
-            id: "xai".into(),
-            kind: "openai".into(),
-            base_url: custom("xai").base_url.unwrap_or_else(|| "https://api.x.ai/v1".into()),
-            api_key: api_key("XAI_API_KEY", "xai"),
-            builtin: true,
-        });
-        out.push(ProviderDef {
-            id: "together".into(),
-            kind: "openai".into(),
-            base_url: custom("together").base_url.unwrap_or_else(|| "https://api.together.xyz/v1".into()),
-            api_key: api_key("TOGETHER_API_KEY", "together"),
-            builtin: true,
-        });
-        out.push(ProviderDef {
-            id: "fireworks".into(),
-            kind: "openai".into(),
-            base_url: custom("fireworks").base_url.unwrap_or_else(|| "https://api.fireworks.ai/inference/v1".into()),
-            api_key: api_key("FIREWORKS_API_KEY", "fireworks"),
-            builtin: true,
-        });
-        out.push(ProviderDef {
-            id: "ollama".into(),
-            kind: "openai".into(),
-            base_url: crate::util::env_prefixed("OLLAMA_HOST")
+        );
+        def(
+            "openrouter",
+            "openai",
+            custom("openrouter")
+                .base_url
+                .unwrap_or_else(|| "https://openrouter.ai/api/v1".into()),
+            api_key("OPENROUTER_API_KEY", "openrouter"),
+        );
+        def(
+            "groq",
+            "openai",
+            custom("groq")
+                .base_url
+                .unwrap_or_else(|| "https://api.groq.com/openai/v1".into()),
+            api_key("GROQ_API_KEY", "groq"),
+        );
+        def(
+            "deepseek",
+            "openai",
+            custom("deepseek")
+                .base_url
+                .unwrap_or_else(|| "https://api.deepseek.com/v1".into()),
+            api_key("DEEPSEEK_API_KEY", "deepseek"),
+        );
+        def(
+            "mistral",
+            "openai",
+            custom("mistral")
+                .base_url
+                .unwrap_or_else(|| "https://api.mistral.ai/v1".into()),
+            api_key("MISTRAL_API_KEY", "mistral"),
+        );
+        def(
+            "xai",
+            "openai",
+            custom("xai")
+                .base_url
+                .unwrap_or_else(|| "https://api.x.ai/v1".into()),
+            api_key("XAI_API_KEY", "xai"),
+        );
+        def(
+            "together",
+            "openai",
+            custom("together")
+                .base_url
+                .unwrap_or_else(|| "https://api.together.xyz/v1".into()),
+            api_key("TOGETHER_API_KEY", "together"),
+        );
+        def(
+            "fireworks",
+            "openai",
+            custom("fireworks")
+                .base_url
+                .unwrap_or_else(|| "https://api.fireworks.ai/inference/v1".into()),
+            api_key("FIREWORKS_API_KEY", "fireworks"),
+        );
+        def(
+            "ollama",
+            "openai",
+            crate::util::env_prefixed("OLLAMA_HOST")
                 .map(normalize_ollama_host)
                 .or_else(|| custom("ollama").base_url)
                 .unwrap_or_else(|| "http://localhost:11434/v1".into()),
-            api_key: None,
-            builtin: true,
-        });
-        out.push(ProviderDef {
-            id: "local".into(),
-            kind: "openai".into(),
-            base_url: crate::util::env_prefixed("LOCAL_BASE_URL")
+            None,
+        );
+        def(
+            "local",
+            "openai",
+            crate::util::env_prefixed("LOCAL_BASE_URL")
                 .or_else(|| custom("local").base_url)
                 .unwrap_or_else(|| "http://localhost:1234/v1".into()),
-            api_key: custom("local").api_key,
-            builtin: true,
-        });
+            custom("local").api_key,
+        );
 
         // User-defined providers from config: any name, OpenAI-compatible by default.
         for (id, profile) in &self.providers {
@@ -186,9 +310,36 @@ impl Config {
                 base_url: profile.base_url.clone().unwrap_or_default(),
                 api_key: profile.api_key.clone(),
                 builtin: false,
+                tool_mode: profile.tool_mode.clone().unwrap_or_else(|| "native".into()),
+                timeout_secs: profile.timeout_secs.unwrap_or(self.request_timeout_secs),
             });
         }
         out
+    }
+
+    /// The context window used for compaction and usage reporting.
+    pub fn context_window_for(&self, resolved: &ResolvedModel) -> u64 {
+        if let Some(window) = self.context_window {
+            return window;
+        }
+        if let Some(window) = self
+            .providers
+            .get(&resolved.def.id)
+            .and_then(|p| p.context_window)
+        {
+            return window;
+        }
+        let known =
+            providers::catalog_models(&resolved.def.id, &resolved.def.base_url, resolved.kind());
+        if let Some(model) = known
+            .iter()
+            .find(|m| m.model == resolved.model || m.id == resolved.id())
+        {
+            if let Some(window) = model.context {
+                return window;
+            }
+        }
+        DEFAULT_CONTEXT_WINDOW
     }
 
     pub fn provider_def(&self, id: &str) -> Option<ProviderDef> {
@@ -215,7 +366,18 @@ impl Config {
     /// Auto-detect the first usable provider: env API keys first, then a
     /// reachable local runtime.
     pub fn autodetect_provider(&self) -> Option<ProviderDef> {
-        for env_name in ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY", "GROQ_API_KEY", "DEEPSEEK_API_KEY", "MISTRAL_API_KEY", "XAI_API_KEY", "TOGETHER_API_KEY", "FIREWORKS_API_KEY"] {
+        for env_name in [
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "GEMINI_API_KEY",
+            "OPENROUTER_API_KEY",
+            "GROQ_API_KEY",
+            "DEEPSEEK_API_KEY",
+            "MISTRAL_API_KEY",
+            "XAI_API_KEY",
+            "TOGETHER_API_KEY",
+            "FIREWORKS_API_KEY",
+        ] {
             if crate::util::env_prefixed(env_name).is_some() {
                 let id = match env_name {
                     "ANTHROPIC_API_KEY" => "anthropic",
@@ -263,6 +425,8 @@ impl Config {
                         base_url: "mock://local".into(),
                         api_key: None,
                         builtin: true,
+                        tool_mode: "native".into(),
+                        timeout_secs: self.request_timeout_secs,
                     },
                     model: r.trim_start_matches("mock/").to_string(),
                 }
@@ -273,7 +437,10 @@ impl Config {
                     .provider_def(provider)
                     .ok_or_else(|| format!("unknown provider `{provider}` — add it under providers in ~/.harmus/config.json or .harmus/settings.json"))?;
                 // Provider-qualified id: keep the remainder verbatim (e.g. openrouter vendor/model).
-                ResolvedModel { def, model: model.to_string() }
+                ResolvedModel {
+                    def,
+                    model: model.to_string(),
+                }
             }
             Some(r) => {
                 // Bare model name: try it against the default provider, then
@@ -297,7 +464,10 @@ impl Config {
                     .as_deref()
                     .and_then(|p| self.provider_def(p))
                     .or_else(|| self.autodetect_provider())
-                    .ok_or_else(|| "no model configured: run `harmus models` to pick one, or export an API key".to_string())?;
+                    .ok_or_else(|| {
+                        "no model configured: run `harmus models` to pick one, or export an API key"
+                            .to_string()
+                    })?;
                 let model = Config::default_model_for(&def.id).to_string();
                 if model.is_empty() {
                     return Err(format!(
@@ -324,10 +494,11 @@ impl ResolvedModel {
         format!("{}/{}", self.def.id, self.model)
     }
     pub fn kind(&self) -> ProviderKind {
-        if self.def.id == "ollama" || self.def.id == "local" || !self.def.builtin {
-            if self.def.base_url.starts_with("http://localhost") || self.def.base_url.starts_with("http://127.") {
-                return ProviderKind::Local;
-            }
+        let local_id = self.def.id == "ollama" || self.def.id == "local" || !self.def.builtin;
+        let local_url = self.def.base_url.starts_with("http://localhost")
+            || self.def.base_url.starts_with("http://127.");
+        if local_id && local_url {
+            return ProviderKind::Local;
         }
         ProviderKind::Api
     }
@@ -336,10 +507,30 @@ impl ResolvedModel {
 /// A live provider instance bound to a resolved model.
 pub fn instantiate(resolved: &ResolvedModel) -> Box<dyn Provider> {
     let def = &resolved.def;
+    let timeout = std::time::Duration::from_secs(def.timeout_secs.clamp(5, 86_400));
     match def.kind.as_str() {
-        "anthropic" => Box::new(anthropic::AnthropicProvider::new(def.base_url.clone(), def.api_key.clone(), resolved.model.clone())),
-        "google" => Box::new(google::GoogleProvider::new(def.base_url.clone(), def.api_key.clone(), resolved.model.clone())),
-        _ => Box::new(openai_compat::OpenAiCompatibleProvider::new(def.id.clone(), def.base_url.clone(), def.api_key.clone(), resolved.model.clone())),
+        "anthropic" => Box::new(anthropic::AnthropicProvider::new(
+            def.base_url.clone(),
+            def.api_key.clone(),
+            resolved.model.clone(),
+            timeout,
+            def.tools_enabled(),
+        )),
+        "google" => Box::new(google::GoogleProvider::new(
+            def.base_url.clone(),
+            def.api_key.clone(),
+            resolved.model.clone(),
+            timeout,
+            def.tools_enabled(),
+        )),
+        _ => Box::new(openai_compat::OpenAiCompatibleProvider::new(
+            def.id.clone(),
+            def.base_url.clone(),
+            def.api_key.clone(),
+            resolved.model.clone(),
+            timeout,
+            def.tools_enabled(),
+        )),
     }
 }
 
@@ -399,6 +590,67 @@ fn apply_settings(cfg: &mut Config, v: &Value) {
     if let Some(t) = obj.get("maxTurns").and_then(Value::as_u64) {
         cfg.max_turns = t.min(10_000) as u32;
     }
+    if let Some(n) = obj.get("maxRepeatedCalls").and_then(Value::as_u64) {
+        cfg.max_repeated_calls = (n as u32).clamp(1, 100);
+    }
+    if let Some(t) = obj.get("requestTimeout").and_then(Value::as_u64) {
+        cfg.request_timeout_secs = t.clamp(5, 86_400);
+    }
+    if let Some(t) = obj.get("bashTimeout").and_then(Value::as_u64) {
+        cfg.bash_timeout_secs = t.clamp(1, 86_400);
+    }
+    if let Some(t) = obj.get("maxOutputTokens").and_then(Value::as_u64) {
+        cfg.max_output_tokens = (t as u32).clamp(64, 1_000_000);
+    }
+    if let Some(b) = obj.get("allowDestructive").and_then(Value::as_bool) {
+        cfg.allow_destructive = b;
+    }
+    if let Some(b) = obj.get("allowOutsideWorkspace").and_then(Value::as_bool) {
+        cfg.allow_outside_workspace = b;
+    }
+    if let Some(security) = obj.get("security").and_then(Value::as_object) {
+        if let Some(b) = security.get("allowDestructive").and_then(Value::as_bool) {
+            cfg.allow_destructive = b;
+        }
+    }
+    if let Some(workspace) = obj.get("workspace").and_then(Value::as_object) {
+        if let Some(b) = workspace.get("allowOutside").and_then(Value::as_bool) {
+            cfg.allow_outside_workspace = b;
+        }
+    }
+    if let Some(context) = obj.get("context").and_then(Value::as_object) {
+        if let Some(w) = context.get("window").and_then(Value::as_u64) {
+            cfg.context_window = Some(w.max(1000));
+        }
+        if let Some(t) = context.get("compactThreshold").and_then(Value::as_f64) {
+            cfg.compact_threshold = t.clamp(0.2, 0.98);
+        }
+        if let Some(k) = context.get("compactKeepRecent").and_then(Value::as_u64) {
+            cfg.compact_keep_recent = (k as usize).clamp(2, 200);
+        }
+    }
+    if let Some(verify) = obj.get("verify").and_then(Value::as_object) {
+        if let Some(b) = verify.get("auto").and_then(Value::as_bool) {
+            cfg.verify.auto = b;
+        }
+        if let Some(cmds) = verify.get("commands").and_then(Value::as_array) {
+            cfg.verify.commands = cmds
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect();
+        }
+        if let Some(cmds) = verify.get("testCommands").and_then(Value::as_array) {
+            cfg.verify.test_commands = cmds
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect();
+        }
+        if let Some(t) = verify.get("timeoutSecs").and_then(Value::as_u64) {
+            cfg.verify.timeout_secs = t.clamp(10, 86_400);
+        }
+    }
     if let Some(providers) = obj.get("providers").and_then(Value::as_object) {
         for (id, pv) in providers {
             let profile = cfg.providers.entry(id.clone()).or_default();
@@ -411,8 +663,34 @@ fn apply_settings(cfg: &mut Config, v: &Value) {
             if let Some(k) = pv.get("kind").and_then(Value::as_str) {
                 profile.kind = Some(k.to_string());
             }
+            if let Some(m) = pv.get("toolMode").and_then(Value::as_str) {
+                profile.tool_mode = Some(m.to_string());
+            }
+            if let Some(t) = pv.get("timeoutSecs").and_then(Value::as_u64) {
+                profile.timeout_secs = Some(t.clamp(5, 86_400));
+            }
+            if let Some(w) = pv.get("contextWindow").and_then(Value::as_u64) {
+                profile.context_window = Some(w.max(1000));
+            }
         }
     }
+}
+
+fn parse_env_u64(name: &str) -> Option<u64> {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+}
+
+fn env_flag(name: &str) -> bool {
+    std::env::var(name)
+        .map(|v| {
+            matches!(
+                v.trim().to_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -422,7 +700,9 @@ mod tests {
     #[test]
     fn resolve_qualified_model() {
         let cfg = Config::default();
-        let m = cfg.resolve_model(Some("anthropic/claude-sonnet-4-5-20250929")).unwrap();
+        let m = cfg
+            .resolve_model(Some("anthropic/claude-sonnet-4-5-20250929"))
+            .unwrap();
         assert_eq!(m.def.id, "anthropic");
         assert_eq!(m.model, "claude-sonnet-4-5-20250929");
     }
@@ -430,7 +710,9 @@ mod tests {
     #[test]
     fn resolve_openrouter_slashes_kept() {
         let cfg = Config::default();
-        let m = cfg.resolve_model(Some("openrouter/anthropic/claude-sonnet-4-5")).unwrap();
+        let m = cfg
+            .resolve_model(Some("openrouter/anthropic/claude-sonnet-4-5"))
+            .unwrap();
         assert_eq!(m.def.id, "openrouter");
         assert_eq!(m.model, "anthropic/claude-sonnet-4-5");
     }

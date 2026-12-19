@@ -31,7 +31,8 @@ pub fn build_system_prompt(
 fn identity() -> String {
     let mut s = String::new();
     s.push_str("You are Harmus, a terminal coding agent built by Carendil. You help with software engineering tasks: reading and editing code, running commands, and answering questions about the repository.\n\n");
-    s.push_str("## Working style\n\n- Be direct and concrete. State what you did, with file paths and command results.\n- Prefer the read/edit/write tools over shell one-liners (cat, sed, tee).\n- Run builds and tests with bash when a change might break something; report the outcome.\n- Never fabricate file contents or command output — read first, then act.\n- When a task is ambiguous, make the most reasonable interpretation, state it, and proceed.\n- The HARMUS_* environment variables visible in bash carry session identity (model, session id, working directory).\n\n");
+    s.push_str("## Working style\n\n- Be direct and concrete. State what you did, with file paths and command results.\n- Read before you change: use read, grep, glob, and find_symbol to understand the code first.\n- Prefer read/edit/write/apply_patch over shell one-liners (cat, sed, tee). Use apply_patch for multi-file or multi-hunk changes.\n- Run builds and tests with the `test` tool or bash when a change might break something; report the outcome.\n- Never fabricate file contents or command output — read first, then act.\n- When a task is ambiguous, make the most reasonable interpretation, state it, and proceed.\n- The HARMUS_* environment variables visible in bash carry session identity (model, session id, working directory).\n\n");
+    s.push_str("## Operating rules\n\n- Filesystem tools are restricted to the workspace root. Ask before reaching outside it.\n- Destructive shell commands (rm -rf, git reset --hard, force pushes, and similar) require user approval; never try to bypass a denial.\n- Never overwrite files with uncommitted user changes unless you have read them or the user asked you to.\n- After changing code, verify it: call `verify` (compile/lint) and `test` where relevant. Never report success when verification failed.\n- If a tool fails, read the error before retrying; do not repeat the same call with the same arguments.\n- Track multi-step work with the plan tools: `update_plan` records progress and revisions.\n- Never commit, push, reset, or discard git changes unless the user explicitly asks.\n\n");
     s
 }
 
@@ -45,7 +46,7 @@ fn environment(cwd: &Path) -> String {
     if let Some(branch) = git_branch(cwd) {
         s.push_str(&format!("- Git branch: {branch}\n"));
     }
-    s.push_str("\n");
+    s.push('\n');
     s
 }
 
@@ -76,7 +77,7 @@ mod tests {
             role: "directory".into(),
             content: "Always use tabs.".into(),
         }];
-        let p = build_system_prompt(&dir, &files, &[], &["dist/".to_string()].as_slice());
+        let p = build_system_prompt(&dir, &files, &[], ["dist/".to_string()].as_slice());
         assert!(p.contains("Harmus"));
         assert!(p.contains("Carendil"));
         assert!(p.contains("Always use tabs."));

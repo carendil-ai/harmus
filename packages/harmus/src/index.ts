@@ -4,7 +4,29 @@
  */
 
 export { CoreBridge } from "./core-bridge.ts";
-export type { CoreEvent, ExternalToolSpec, ExternalToolExecutor } from "./core-bridge.ts";
-export { discoverPlugins } from "./plugins/loader.ts";
+export type {
+        CoreEvent,
+        ExternalToolSpec,
+        ExternalToolExecutor,
+        ApprovalRequest,
+        ApprovalHandler,
+} from "./core-bridge.ts";
+export {
+        discoverPlugins,
+        discoverPluginReport,
+        validatePlugin,
+        loadPluginSettings,
+        savePluginSettings,
+        pluginSettingsPath,
+        BUILTIN_TOOL_NAMES,
+        DEFAULT_PERMISSIONS,
+} from "./plugins/loader.ts";
+export type {
+        LoadedPlugin,
+        PluginValidation,
+        PluginIssue,
+        PluginReport,
+        PluginSettings,
+} from "./plugins/loader.ts";
 export { activate, bindToBridge } from "./plugins/runtime.ts";
-export const VERSION = "1.0.0";
+export const VERSION = "0.2.0";

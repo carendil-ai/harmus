@@ -1,4 +1,4 @@
-//! The write tool: create or overwrite files.
+//! The write tool: create or overwrite files atomically.
 
 use super::*;
 
@@ -9,42 +9,64 @@ impl Tool for WriteTool {
         "write"
     }
     fn description(&self) -> &'static str {
-        "Create or overwrite a file with the given content. Parent directories are created as needed. Prefer edit for changes to existing files."
+        "Create or overwrite a file with the given content. Parent directories are created as needed. Writes are atomic. Prefer edit or apply_patch for changes to existing files."
     }
     fn schema(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "path": prop("Path of the file to write (relative to the cwd or absolute)"),
-                "content": prop("Full file content to write")
+                "path": prop("Path of the file to write (relative to the cwd or absolute inside the workspace)"),
+                "content": prop("Full file content to write"),
+                "force": { "type": "boolean", "description": "Overwrite a file with uncommitted git changes that was not read in this session" }
             },
             "required": ["path", "content"]
         })
     }
 
     fn execute(&self, input: &Value, ctx: &ToolCtx) -> ToolResult {
-        let Some(path) = str_field(input, "path") else {
+        let Some(raw_path) = str_field(input, "path") else {
             return ToolResult::err("write: missing required field `path`");
         };
         let Some(content) = str_field(input, "content") else {
             return ToolResult::err("write: missing required field `content`");
         };
-        let path = resolve_path(&path, &ctx.cwd);
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() && std::fs::create_dir_all(parent).is_err() {
-                return ToolResult::err(format!("write: cannot create parent dir for {}", path.display()));
-            }
-        }
+        let path = match ctx.resolve(&raw_path) {
+            Ok(path) => path,
+            Err(e) => return ToolResult::err(format!("write: {e}")),
+        };
         if path.is_dir() {
             return ToolResult::err(format!("write: {} is a directory", path.display()));
         }
-        match std::fs::write(&path, content.as_bytes()) {
-            Ok(_) => ToolResult::ok(format!(
-                "Wrote {} to {} ({} lines)",
-                crate::util::format_size(content.len() as u64),
-                path.display(),
-                content.lines().count()
-            )),
+        let force = bool_field(input, "force");
+        if let Err(e) = ctx.ensure_write_allowed(&path, force) {
+            return ToolResult::err(format!("write: {e}"));
+        }
+        let before = std::fs::read_to_string(&path).ok();
+        let existed = before.is_some();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() && std::fs::create_dir_all(parent).is_err() {
+                return ToolResult::err(format!(
+                    "write: cannot create parent dir for {}",
+                    path.display()
+                ));
+            }
+        }
+        match crate::util::write_atomic(&path, content.as_bytes()) {
+            Ok(()) => {
+                ctx.record_change(
+                    &path,
+                    if existed { "modified" } else { "created" },
+                    "write",
+                    before.as_deref(),
+                    Some(&content),
+                );
+                ToolResult::ok(format!(
+                    "Wrote {} to {} ({} lines)",
+                    crate::util::format_size(content.len() as u64),
+                    path.display(),
+                    content.lines().count()
+                ))
+            }
             Err(e) => ToolResult::err(format!("write: failed to write {}: {e}", path.display())),
         }
     }
@@ -53,15 +75,32 @@ impl Tool for WriteTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
 
     #[test]
-    fn writes_creates_parents() {
+    fn writes_creates_parents_and_records_change() {
         let dir = std::env::temp_dir().join(format!("harmus-write-{}", crate::util::short_id()));
-        let c = ToolCtx { cwd: dir.clone(), root: dir.clone(), cancel: Arc::new(AtomicBool::new(false)), env: vec![] };
-        let r = WriteTool.execute(&json!({ "path": "nested/deep/file.txt", "content": "hello" }), &c);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = ToolCtx::new(dir.clone(), dir.clone());
+        let r = WriteTool.execute(
+            &json!({ "path": "nested/deep/file.txt", "content": "hello" }),
+            &ctx,
+        );
         assert!(!r.error, "{}", r.output);
-        assert_eq!(std::fs::read_to_string(dir.join("nested/deep/file.txt")).unwrap(), "hello");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("nested/deep/file.txt")).unwrap(),
+            "hello"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn blocks_writes_outside_the_workspace() {
+        let dir = std::env::temp_dir().join(format!("harmus-write-{}", crate::util::short_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = ToolCtx::new(dir.clone(), dir.clone());
+        let r = WriteTool.execute(&json!({ "path": "../escape.txt", "content": "x" }), &ctx);
+        assert!(r.error);
+        assert!(r.output.contains("outside the workspace"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -27,7 +27,12 @@ pub fn timestamp_compact() -> String {
     let days = secs / 86_400;
     let rem = secs % 86_400;
     let (y, m, d) = civil_from_days(days as i64);
-    format!("{y:04}{m:02}{d:02}-{:02}{:02}{:02}", rem / 3600, (rem % 3600) / 60, rem % 60)
+    format!(
+        "{y:04}{m:02}{d:02}-{:02}{:02}{:02}",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
 }
 
 /// RFC3339-ish UTC timestamp.
@@ -39,7 +44,12 @@ pub fn timestamp_iso() -> String {
     let days = secs / 86_400;
     let rem = secs % 86_400;
     let (y, m, d) = civil_from_days(days as i64);
-    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, (rem % 3600) / 60, rem % 60)
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
 }
 
 /// Days-since-epoch to civil date (Howard Hinnant's algorithm).
@@ -131,6 +141,62 @@ pub fn format_size(bytes: u64) -> String {
     }
 }
 
+/// Write a file atomically: write a sibling temp file, then rename it into
+/// place. Falls back to remove-then-rename on platforms where rename cannot
+/// replace an existing file.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file".into());
+    let tmp = parent.join(format!(".{name}.harmus-{}.tmp", short_id()));
+    {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(first) => {
+            let removed = std::fs::remove_file(path);
+            match std::fs::rename(&tmp, path) {
+                Ok(()) => Ok(()),
+                Err(second) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    Err(if removed.is_err() { first } else { second })
+                }
+            }
+        }
+    }
+}
+
+/// Whether bytes look like a binary file: a NUL byte in the prefix.
+pub fn looks_binary(bytes: &[u8]) -> bool {
+    bytes.iter().take(8192).any(|b| *b == 0)
+}
+
+/// The dominant line ending in a text (`\r\n` or `\n`).
+pub fn dominant_line_ending(text: &str) -> &'static str {
+    if text.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    }
+}
+
+/// Human duration from milliseconds.
+pub fn format_duration_ms(ms: u64) -> String {
+    if ms < 1000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.1}s", ms as f64 / 1000.0)
+    } else {
+        format!("{}m{:02}s", ms / 60_000, (ms % 60_000) / 1000)
+    }
+}
+
 /// Truncate a string to `max` bytes on a char boundary, appending a notice.
 pub fn truncate_str(s: &str, max: usize) -> String {
     if s.len() <= max {
@@ -141,7 +207,11 @@ pub fn truncate_str(s: &str, max: usize) -> String {
         cut -= 1;
     }
     let mut out = s[..cut].to_string();
-    out.push_str(&format!("\n… truncated ({}, full length {} bytes)", format_size(max as u64), s.len()));
+    out.push_str(&format!(
+        "\n… truncated ({}, full length {} bytes)",
+        format_size(max as u64),
+        s.len()
+    ));
     out
 }
 
