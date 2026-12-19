@@ -1,6 +1,6 @@
 {
 	"name": "@carendil-ai/harmus-plugin-sdk",
-	"version": "1.0.0",
+	"version": "0.2.0",
 	"description": "Plugin development SDK for Harmus — types, helpers, and the plugin API surface. Harmus is a product of Carendil.",
 	"type": "module",
 	"main": "./src/index.ts",

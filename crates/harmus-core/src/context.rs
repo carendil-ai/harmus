@@ -58,7 +58,12 @@ pub fn load_context_files(cwd: &Path) -> Vec<ContextFile> {
     let cwd_abs = absolute(cwd);
 
     // 1. Global.
-    push_file(&mut files, &mut seen, home_dir().join(".harmus").join("harmus.md"), "global");
+    push_file(
+        &mut files,
+        &mut seen,
+        home_dir().join(".harmus").join("harmus.md"),
+        "global",
+    );
 
     // 2. Directory context, root → cwd.
     let mut ancestors: Vec<PathBuf> = Vec::new();
@@ -88,12 +93,22 @@ pub fn load_context_files(cwd: &Path) -> Vec<ContextFile> {
     }
 
     // 4. Local personal context at the project root.
-    push_file(&mut files, &mut seen, project_root.join("harmus.local.md"), "local");
+    push_file(
+        &mut files,
+        &mut seen,
+        project_root.join("harmus.local.md"),
+        "local",
+    );
 
     // 5. `.harmus/` markdown.
     let harmus_dir = project_root.join(".harmus");
     for sub in ["context", "agents", "skills"] {
-        collect_md_dir(&mut files, &mut seen, &harmus_dir.join(sub), format!(".harmus/{sub}"));
+        collect_md_dir(
+            &mut files,
+            &mut seen,
+            &harmus_dir.join(sub),
+            format!(".harmus/{sub}"),
+        );
     }
     // Plugin docs under .harmus/plugins/<name>/*.md (max 2 each).
     if let Ok(entries) = std::fs::read_dir(harmus_dir.join("plugins")) {
@@ -104,8 +119,17 @@ pub fn load_context_files(cwd: &Path) -> Vec<ContextFile> {
             .collect();
         plugin_dirs.sort();
         for pd in plugin_dirs {
-            let name = pd.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            collect_md_dir_limit(&mut files, &mut seen, &pd, format!(".harmus/plugins/{name}"), 2);
+            let name = pd
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            collect_md_dir_limit(
+                &mut files,
+                &mut seen,
+                &pd,
+                format!(".harmus/plugins/{name}"),
+                2,
+            );
         }
     }
 
@@ -119,7 +143,12 @@ pub fn render_context(files: &[ContextFile]) -> String {
     }
     let mut out = String::from("## Project context\n\nLoaded from your markdown context files. Later entries are more specific to this directory.\n\n");
     for f in files {
-        out.push_str(&format!("### {} ({})\n\n{}\n\n", f.path.display(), f.role, f.content.trim()));
+        out.push_str(&format!(
+            "### {} ({})\n\n{}\n\n",
+            f.path.display(),
+            f.role,
+            f.content.trim()
+        ));
     }
     out
 }
@@ -142,7 +171,12 @@ fn well_known_in_dir(dir: &Path) -> Vec<(String, PathBuf)> {
     out
 }
 
-fn push_file(files: &mut Vec<ContextFile>, seen: &mut BTreeSet<String>, path: PathBuf, role: impl Into<String>) {
+fn push_file(
+    files: &mut Vec<ContextFile>,
+    seen: &mut BTreeSet<String>,
+    path: PathBuf,
+    role: impl Into<String>,
+) {
     if !path.is_file() {
         return;
     }
@@ -157,10 +191,19 @@ fn push_file(files: &mut Vec<ContextFile>, seen: &mut BTreeSet<String>, path: Pa
     if content.trim().is_empty() {
         return;
     }
-    files.push(ContextFile { path, role: role.into(), content });
+    files.push(ContextFile {
+        path,
+        role: role.into(),
+        content,
+    });
 }
 
-fn collect_md_dir(files: &mut Vec<ContextFile>, seen: &mut BTreeSet<String>, dir: &Path, role: String) {
+fn collect_md_dir(
+    files: &mut Vec<ContextFile>,
+    seen: &mut BTreeSet<String>,
+    dir: &Path,
+    role: String,
+) {
     collect_md_dir_limit(files, seen, dir, role, usize::MAX);
 }
 

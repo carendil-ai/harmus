@@ -9,7 +9,7 @@
 
 use crate::types::{AssistantTurn, Message, ModelInfo, ProviderKind, StreamEvent, ToolSpec};
 use serde_json::{json, Value};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 pub mod anthropic;
@@ -47,12 +47,162 @@ pub trait Provider: Send + Sync {
     ) -> Result<AssistantTurn, String>;
 }
 
-/// Shared HTTP agent: bounded timeouts, no redirects weirdness.
+/// Shared HTTP agent: bounded timeouts.
 pub(crate) fn http() -> ureq::Agent {
+    http_with_timeout(Duration::from_secs(600))
+}
+
+/// HTTP agent with a caller-provided request timeout.
+pub(crate) fn http_with_timeout(timeout: Duration) -> ureq::Agent {
     ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(15))
-        .timeout(Duration::from_secs(600))
+        .timeout(timeout.max(Duration::from_secs(5)))
         .build()
+}
+
+/// Retry transient failures (transport errors, 429, 5xx) with exponential
+/// backoff, honoring `Retry-After`. Cancellation aborts the wait.
+pub(crate) fn send_with_retry(
+    provider: &str,
+    cancel: &AtomicBool,
+    mut send: impl FnMut() -> Result<ureq::Response, Box<ureq::Error>>,
+) -> Result<ureq::Response, String> {
+    const MAX_ATTEMPTS: u32 = 3;
+    let mut delay = Duration::from_millis(500);
+    let mut last_error = String::new();
+    for attempt in 1..=MAX_ATTEMPTS {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
+        match send() {
+            Ok(response) => return Ok(response),
+            Err(error) => {
+                let (retryable, message, retry_after) = classify_error(provider, *error);
+                last_error = message;
+                if !retryable || attempt == MAX_ATTEMPTS {
+                    return Err(last_error);
+                }
+                let wait = retry_after.unwrap_or(delay).min(Duration::from_secs(30));
+                let deadline = std::time::Instant::now() + wait;
+                while std::time::Instant::now() < deadline {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err("cancelled".into());
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                delay = (delay * 2).min(Duration::from_secs(10));
+            }
+        }
+    }
+    Err(last_error)
+}
+
+fn retryable_status(code: u16) -> bool {
+    code == 429 || (500..600).contains(&code)
+}
+
+/// Classify a ureq error: retryable, message, and any server-provided delay.
+fn classify_error(provider: &str, error: ureq::Error) -> (bool, String, Option<Duration>) {
+    match error {
+        ureq::Error::Status(code, response) => {
+            let retry_after = response
+                .header("retry-after")
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .map(Duration::from_secs);
+            let body = response.into_string().unwrap_or_default();
+            let body = crate::util::truncate_str(&crate::security::redact_secrets(&body), 2000);
+            let retryable = retryable_status(code);
+            let message = match code {
+                401 | 403 => format!(
+                    "{provider} authentication failed ({code}); check the API key for this provider. {body}"
+                ),
+                404 => format!("{provider} endpoint not found ({code}); check the provider baseUrl. {body}"),
+                429 => {
+                    let wait = retry_after.map(|d| format!(" retry after {}s.", d.as_secs())).unwrap_or_default();
+                    format!("{provider} rate limit reached (429);{wait} {body}")
+                }
+                500..=599 => format!("{provider} server error ({code}); the provider may be temporarily unavailable. {body}"),
+                _ => format!("{provider} error {code}: {body}"),
+            };
+            (retryable, message, retry_after)
+        }
+        ureq::Error::Transport(t) => {
+            let message = format!("{provider} transport error: {t}");
+            (true, crate::security::redact_secrets(&message), None)
+        }
+    }
+}
+
+/// Parse tool arguments, repairing common malformed shapes (code fences,
+/// trailing commas, prose around the object). Returns a clear error when
+/// repair is impossible, so the model can retry instead of the tool running
+/// with empty arguments.
+pub(crate) fn parse_tool_arguments(raw: &str) -> Result<Value, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(json!({}));
+    }
+    let candidates = {
+        let mut out = vec![trimmed.to_string()];
+        let unfenced = trimmed
+            .trim_start_matches("```json")
+            .trim_start_matches("```JSON")
+            .trim_start_matches("```")
+            .trim_end_matches("```")
+            .trim()
+            .to_string();
+        if unfenced != trimmed {
+            out.push(unfenced);
+        }
+        if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}')) {
+            if start < end {
+                out.push(trimmed[start..=end].to_string());
+            }
+        }
+        out
+    };
+    let trailing_comma = regex::Regex::new(r",(\s*[}\]])").ok();
+    for candidate in &candidates {
+        if let Ok(value) = serde_json::from_str::<Value>(candidate) {
+            if value.is_object() {
+                return Ok(value);
+            }
+            return Err(format!(
+                "tool arguments must be a JSON object, got {}",
+                json_kind(&value)
+            ));
+        }
+        if let Some(re) = &trailing_comma {
+            let repaired = re.replace_all(candidate, "$1").to_string();
+            if repaired != *candidate {
+                if let Ok(value) = serde_json::from_str::<Value>(&repaired) {
+                    if value.is_object() {
+                        return Ok(value);
+                    }
+                }
+            }
+        }
+    }
+    Err(format!(
+        "tool arguments are not valid JSON: {}",
+        crate::util::truncate_str(trimmed, 500)
+    ))
+}
+
+fn json_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+    }
+}
+
+/// A consistent error for streams that end without any response.
+pub(crate) fn incomplete_stream(provider: &str) -> String {
+    format!("{provider} stream ended without a response (interrupted connection or empty completion); retry the request")
 }
 
 /// Probe whether a local OpenAI-compatible runtime answers at `base`.
@@ -91,10 +241,7 @@ pub fn catalog_models(provider: &str, base_url: &str, kind: ProviderKind) -> Vec
             ("llama-3.3-70b-versatile", 128_000),
             ("qwen/qwen3-32b", 128_000),
         ],
-        "deepseek" => &[
-            ("deepseek-chat", 128_000),
-            ("deepseek-reasoner", 128_000),
-        ],
+        "deepseek" => &[("deepseek-chat", 128_000), ("deepseek-reasoner", 128_000)],
         "mistral" => &[
             ("mistral-large-latest", 128_000),
             ("devstral-medium-latest", 128_000),
@@ -130,17 +277,6 @@ pub fn catalog_models(provider: &str, base_url: &str, kind: ProviderKind) -> Vec
         .collect()
 }
 
-/// Format a ureq error with the response body when the server answered.
-pub(crate) fn http_error(provider: &str, e: ureq::Error) -> String {
-    match e {
-        ureq::Error::Status(code, resp) => {
-            let body = resp.into_string().unwrap_or_default();
-            format!("{provider} error {code}: {}", crate::util::truncate_str(&body, 2000))
-        }
-        ureq::Error::Transport(t) => format!("{provider} transport error: {t}"),
-    }
-}
-
 /// JSON schema fragment for a tool in OpenAI style.
 pub(crate) fn openai_tool(spec: &ToolSpec) -> Value {
     json!({
@@ -161,7 +297,10 @@ pub(crate) struct SseLines<R: std::io::BufRead> {
 
 impl<R: std::io::BufRead> SseLines<R> {
     pub fn new(reader: R, data_prefix: &'static str) -> Self {
-        SseLines { reader, data_prefix }
+        SseLines {
+            reader,
+            data_prefix,
+        }
     }
 }
 
@@ -187,5 +326,63 @@ impl<R: std::io::BufRead> Iterator for SseLines<R> {
                 Err(e) => return Some(Err(e.to_string())),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_plain_tool_arguments() {
+        let v = parse_tool_arguments(r#"{"path":"a.rs","limit":3}"#).unwrap();
+        assert_eq!(v["path"], "a.rs");
+        assert_eq!(v["limit"], 3);
+    }
+
+    #[test]
+    fn parses_fenced_and_embedded_arguments() {
+        let fenced = parse_tool_arguments("```json\n{\"pattern\":\"fn main\"}\n```").unwrap();
+        assert_eq!(fenced["pattern"], "fn main");
+        let embedded = parse_tool_arguments("calling with {\"path\":\"x\"} now").unwrap();
+        assert_eq!(embedded["path"], "x");
+    }
+
+    #[test]
+    fn repairs_trailing_commas() {
+        let v = parse_tool_arguments(r#"{"path":"a",}"#).unwrap();
+        assert_eq!(v["path"], "a");
+    }
+
+    #[test]
+    fn rejects_non_object_arguments() {
+        let err = parse_tool_arguments("[1,2,3]").unwrap_err();
+        assert!(err.contains("must be a JSON object"), "{err}");
+        assert!(parse_tool_arguments("not json").is_err());
+    }
+
+    #[test]
+    fn empty_arguments_are_an_empty_object() {
+        assert_eq!(parse_tool_arguments("  ").unwrap(), json!({}));
+    }
+
+    #[test]
+    fn retries_rate_limits_and_server_errors_only() {
+        assert!(retryable_status(429));
+        assert!(retryable_status(500));
+        assert!(retryable_status(503));
+        assert!(!retryable_status(400));
+        assert!(!retryable_status(401));
+        assert!(!retryable_status(404));
+    }
+
+    #[test]
+    fn sse_lines_skip_events_and_stop_at_done() {
+        let input =
+            ": keep-alive\nevent: message\ndata: {\"a\":1}\n\ndata: [DONE]\ndata: ignored\n";
+        let lines: Vec<String> = SseLines::new(std::io::Cursor::new(input.as_bytes()), "data:")
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(lines, vec!["{\"a\":1}"]);
     }
 }

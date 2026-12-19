@@ -3,7 +3,7 @@ resolver = "2"
 members = ["harmus-core", "harmus-tui"]
 
 [workspace.package]
-version = "1.0.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 authors = ["Carendil"]

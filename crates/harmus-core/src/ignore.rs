@@ -4,7 +4,7 @@
 //! custom ignore filename alongside `.gitignore`, so search tools (glob,
 //! grep, ls) honor both.
 
-use ignore::{WalkBuilder, Walk};
+use ignore::{Walk, WalkBuilder};
 use std::path::{Path, PathBuf};
 
 /// The custom ignore filename Harmus reads in every walked directory.
@@ -78,7 +78,10 @@ mod tests {
         std::fs::write(dir.join("debug.log"), "log").unwrap();
 
         let files = walk_files(&dir);
-        let names: Vec<String> = files.iter().map(|f| f.to_string_lossy().to_string()).collect();
+        let names: Vec<String> = files
+            .iter()
+            .map(|f| f.to_string_lossy().to_string())
+            .collect();
         assert!(names.contains(&"src/main.rs".to_string()));
         assert!(!names.iter().any(|n| n.contains("secrets")));
         assert!(!names.iter().any(|n| n.contains("log")));

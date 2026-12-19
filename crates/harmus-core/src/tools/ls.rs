@@ -25,7 +25,10 @@ impl Tool for LsTool {
 
     fn execute(&self, input: &Value, ctx: &ToolCtx) -> ToolResult {
         let target = match str_field(input, "path") {
-            Some(p) => resolve_path(&p, &ctx.cwd),
+            Some(p) => match ctx.resolve(&p) {
+                Ok(path) => path,
+                Err(e) => return ToolResult::err(format!("grep: {e}")),
+            },
             None => ctx.cwd.clone(),
         };
         if !target.exists() {
@@ -44,7 +47,11 @@ impl Tool for LsTool {
             }
             let ft = entry.file_type().unwrap();
             let name = entry.file_name().to_string_lossy().to_string();
-            let size = ft.is_file().then(|| entry.metadata().map(|m| m.len()).unwrap_or(0)).unwrap_or(0);
+            let size = if ft.is_file() {
+                entry.metadata().map(|m| m.len()).unwrap_or(0)
+            } else {
+                0
+            };
             entries.push((name, ft.is_dir(), size));
         }
         entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -72,7 +79,6 @@ impl Tool for LsTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
 
     #[test]
     fn lists_children_with_ignore() {
@@ -82,7 +88,7 @@ mod tests {
         std::fs::write(dir.join("README.md"), "readme").unwrap();
         std::fs::write(dir.join(".harmusignore"), "junk/\n").unwrap();
 
-        let c = ToolCtx { cwd: dir.clone(), root: dir.clone(), cancel: Arc::new(AtomicBool::new(false)), env: vec![] };
+        let c = ToolCtx::new(dir.clone(), dir.clone());
         let r = LsTool.execute(&json!({}), &c);
         assert!(!r.error, "{}", r.output);
         assert!(r.output.contains("src/"));

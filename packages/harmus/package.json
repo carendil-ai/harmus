@@ -1,6 +1,6 @@
 {
 	"name": "@carendil-ai/harmus",
-	"version": "1.0.0",
+	"version": "0.2.0",
 	"description": "Harmus — a terminal coding agent. Rust core, OpenTUI interface, TypeScript + Bun app layer. A product of Carendil.",
 	"type": "module",
 	"bin": {
@@ -18,6 +18,6 @@
 	"license": "MIT",
 	"repository": "https://github.com/carendil-ai/harmus",
 	"dependencies": {
-		"@carendil-ai/harmus-plugin-sdk": "workspace:1.0.0"
+		"@carendil-ai/harmus-plugin-sdk": "workspace:0.2.0"
 	}
 }

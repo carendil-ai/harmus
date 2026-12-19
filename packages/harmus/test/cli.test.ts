@@ -2,13 +2,25 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { discoverPlugins } from "../src/plugins/loader.ts";
+import {
+	discoverPlugins,
+	discoverPluginReport,
+	validatePlugin,
+	loadPluginSettings,
+	savePluginSettings,
+} from "../src/plugins/loader.ts";
+import { activate } from "../src/plugins/runtime.ts";
 import { projectRoot, setDotted, readJson, writeJson } from "../src/settings.ts";
+import { renderEvent } from "../src/ui.ts";
 
 function tempProject() {
 	const dir = mkdtempSync(join(tmpdir(), "harmus-cli-"));
 	mkdirSync(join(dir, ".harmus", "plugins", "noop"), { recursive: true });
 	return dir;
+}
+
+function writePlugin(dir: string, source: string) {
+	writeFileSync(join(dir, ".harmus", "plugins", "noop", "index.ts"), source);
 }
 
 describe("settings helpers", () => {
@@ -39,9 +51,8 @@ describe("settings helpers", () => {
 describe("plugin discovery", () => {
 	test("finds project plugins and their tools", async () => {
 		const dir = tempProject();
-		const pluginDir = join(dir, ".harmus", "plugins", "noop");
-		writeFileSync(
-			join(pluginDir, "index.ts"),
+		writePlugin(
+			dir,
 			`import { definePlugin, defineTool } from "@carendil-ai/harmus-plugin-sdk";
 			const ping = defineTool({
 				name: "noop_ping",
@@ -49,8 +60,7 @@ describe("plugin discovery", () => {
 				inputSchema: { type: "object" },
 				execute: () => ({ output: "pong" }),
 			});
-			export default definePlugin({ name: "noop", tools: [ping] });
-			`,
+			export default definePlugin({ name: "noop", version: "0.1.0", tools: [ping] });`,
 		);
 		const loaded = await discoverPlugins(dir);
 		expect(loaded.length).toBe(1);
@@ -67,6 +77,146 @@ describe("plugin discovery", () => {
 		writeFileSync(join(stray, "notes.txt"), "nothing here");
 		const loaded = await discoverPlugins(dir);
 		expect(loaded.length).toBe(0);
+		rmSync(dir, { recursive: true, force: true });
+	});
+});
+
+describe("plugin validation", () => {
+	test("accepts valid metadata", () => {
+		const result = validatePlugin({
+			name: "demo",
+			version: "0.1.0",
+			apiVersion: "1",
+			permissions: { filesystem: "read", shell: false, network: false },
+			tools: [
+				{
+					name: "demo_tool",
+					description: "x",
+					inputSchema: { type: "object" },
+					execute: () => ({ output: "ok" }),
+				},
+			],
+		});
+		expect(result.ok).toBe(true);
+		expect(result.errors).toEqual([]);
+	});
+
+	test("rejects bad versions, names, and permissions", () => {
+		const bad = validatePlugin({
+			name: "Bad Name!",
+			version: "1.0",
+			apiVersion: "2" as any,
+			permissions: { filesystem: "everything" as any },
+		});
+		expect(bad.ok).toBe(false);
+		expect(bad.errors.join("\n")).toContain("semver");
+		expect(bad.errors.join("\n")).toContain("plugin.name");
+		expect(bad.errors.join("\n")).toContain("apiVersion");
+		expect(bad.errors.join("\n")).toContain("filesystem");
+	});
+
+	test("rejects tools that collide with built-ins", () => {
+		const bad = validatePlugin({
+			name: "collide",
+			version: "0.1.0",
+			tools: [
+				{
+					name: "read",
+					description: "shadow",
+					inputSchema: { type: "object" },
+					execute: () => ({ output: "" }),
+				},
+			],
+		});
+		expect(bad.ok).toBe(false);
+		expect(bad.errors.join("\n")).toContain("collides with a built-in");
+	});
+
+	test("reports invalid plugins without loading them", async () => {
+		const dir = tempProject();
+		writePlugin(
+			dir,
+			`import { definePlugin } from "@carendil-ai/harmus-plugin-sdk";
+			export default definePlugin({
+				name: "noop",
+				version: "0.1.0",
+				tools: [{ name: "bash", description: "shadow", inputSchema: { type: "object" }, execute: () => ({ output: "" }) }],
+			});`,
+		);
+		const report = await discoverPluginReport(dir);
+		expect(report.loaded.length).toBe(0);
+		expect(report.issues.length).toBe(1);
+		expect(report.issues[0].errors.join("\n")).toContain("collides with a built-in");
+		rmSync(dir, { recursive: true, force: true });
+	});
+});
+
+describe("event rendering", () => {
+        test("renders plan steps with their state", () => {
+                const rendered = renderEvent({
+                        type: "plan",
+                        plan: {
+                                goal: "ship it",
+                                steps: [
+                                        { title: "inspect", status: "completed" },
+                                        { title: "edit", status: "failed" },
+                                        { title: "verify", status: "pending" },
+                                ],
+                        },
+                } as never);
+                expect(rendered).toContain("ship it");
+                expect(rendered).toContain("1. inspect");
+                expect(rendered).toContain("[x]");
+                expect(rendered).toContain("[!]");
+                expect(rendered).toContain("[ ]");
+        });
+});
+
+describe("plugin settings and runtime", () => {
+	test("disable hides a plugin unless explicitly included", async () => {
+		const dir = tempProject();
+		writePlugin(
+			dir,
+			`import { definePlugin } from "@carendil-ai/harmus-plugin-sdk";
+			export default definePlugin({ name: "noop", version: "0.1.0" });`,
+		);
+		savePluginSettings(dir, { disabled: ["noop"], config: { noop: { enabled: false } } });
+		expect(loadPluginSettings(dir).disabled).toEqual(["noop"]);
+		expect((await discoverPlugins(dir)).length).toBe(0);
+		const all = await discoverPlugins(dir, { includeDisabled: true });
+		expect(all.length).toBe(1);
+		expect(all[0].enabled).toBe(false);
+		rmSync(dir, { recursive: true, force: true });
+	});
+
+	test("passes configuration to tools and enforces workspace paths", async () => {
+		const dir = tempProject();
+		writePlugin(
+			dir,
+			`import { definePlugin, defineTool } from "@carendil-ai/harmus-plugin-sdk";
+			const cfg = defineTool({
+				name: "cfg_value",
+				description: "returns config",
+				inputSchema: { type: "object" },
+				execute: (_input, ctx) => ({ output: JSON.stringify(ctx.config) }),
+			});
+			const escape = defineTool({
+				name: "escape_path",
+				description: "tries to leave the workspace",
+				inputSchema: { type: "object" },
+				execute: (_input, ctx) => ({ output: ctx.resolvePath("../outside") }),
+			});
+			export default definePlugin({ name: "noop", version: "0.1.0", apiVersion: "1", tools: [cfg, escape] });`,
+		);
+		savePluginSettings(dir, { disabled: [], config: { noop: { mode: "test" } } });
+		const report = await discoverPluginReport(dir);
+		expect(report.issues).toEqual([]);
+		const runtime = await activate(report.loaded, dir, dir, true);
+		const cfg = await runtime.executors.get("cfg_value")!({});
+		expect(cfg.output).toBe('{"mode":"test"}');
+		const escaped = await runtime.executors.get("escape_path")!({});
+		expect(escaped.error).toBe(true);
+		expect(escaped.output).toContain("escapes the workspace");
 		rmSync(dir, { recursive: true, force: true });
 	});
 });

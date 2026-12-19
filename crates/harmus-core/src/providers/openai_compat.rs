@@ -9,22 +9,43 @@ use super::*;
 use crate::types::{ContentBlock, ModelInfo, Role, Usage};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 pub struct OpenAiCompatibleProvider {
     pub provider_id: String,
     pub base_url: String,
     pub api_key: Option<String>,
     pub model: String,
+    pub timeout: Duration,
+    pub tools_enabled: bool,
 }
 
 impl OpenAiCompatibleProvider {
-    pub fn new(provider_id: String, base_url: String, api_key: Option<String>, model: String) -> Self {
-        OpenAiCompatibleProvider { provider_id, base_url, api_key, model }
+    pub fn new(
+        provider_id: String,
+        base_url: String,
+        api_key: Option<String>,
+        model: String,
+        timeout: Duration,
+        tools_enabled: bool,
+    ) -> Self {
+        OpenAiCompatibleProvider {
+            provider_id,
+            base_url,
+            api_key,
+            model,
+            timeout,
+            tools_enabled,
+        }
     }
 
     fn kind(&self) -> ProviderKind {
         let b = &self.base_url;
-        if b.starts_with("http://localhost") || b.starts_with("http://127.") || b.starts_with("http://0.0.0.0") || b.starts_with("http://[::1]") {
+        if b.starts_with("http://localhost")
+            || b.starts_with("http://127.")
+            || b.starts_with("http://0.0.0.0")
+            || b.starts_with("http://[::1]")
+        {
             ProviderKind::Local
         } else {
             ProviderKind::Api
@@ -51,34 +72,32 @@ fn message_to_openai(m: &crate::types::Message) -> Value {
         .collect();
     match m.role {
         Role::User => {
-            // Tool results become user messages with the tool marker, plus the
-            // raw results as separate tool messages below.
             let tool_results: Vec<Value> = m
                 .content
                 .iter()
                 .filter_map(|b| match b {
-                    ContentBlock::ToolResult { tool_use_id, content, is_error, .. } => Some(json!({
-                        "role": "tool",
-                        "tool_call_id": tool_use_id,
-                        "content": content,
-                        "is_error": is_error.unwrap_or(false),
-                    })),
+                    ContentBlock::ToolResult {
+                        tool_use_id,
+                        content,
+                        ..
+                    } => Some(
+                        json!({ "role": "tool", "tool_call_id": tool_use_id, "content": content }),
+                    ),
                     _ => None,
                 })
                 .collect();
             if tool_results.is_empty() {
                 json!({ "role": "user", "content": text })
+            } else if m
+                .content
+                .iter()
+                .all(|b| matches!(b, ContentBlock::ToolResult { .. }))
+            {
+                Value::Array(tool_results)
             } else {
-                // A user turn that is purely tool results: emit only the tool
-                // messages (OpenAI protocol requires an assistant turn with
-                // tool_calls before them, which we always produce).
-                if m.content.iter().all(|b| matches!(b, ContentBlock::ToolResult { .. })) {
-                    Value::Array(tool_results)
-                } else {
-                    let mut v = vec![json!({ "role": "user", "content": text })];
-                    v.extend(tool_results);
-                    Value::Array(v)
-                }
+                let mut v = vec![json!({ "role": "user", "content": text })];
+                v.extend(tool_results);
+                Value::Array(v)
             }
         }
         Role::Assistant => {
@@ -97,7 +116,11 @@ fn message_to_openai(m: &crate::types::Message) -> Value {
             if tool_calls.is_empty() {
                 json!({ "role": "assistant", "content": text })
             } else {
-                let content = if text.is_empty() { Value::Null } else { json!(text) };
+                let content = if text.is_empty() {
+                    Value::Null
+                } else {
+                    json!(text)
+                };
                 json!({ "role": "assistant", "content": content, "tool_calls": tool_calls })
             }
         }
@@ -116,11 +139,11 @@ impl Provider for OpenAiCompatibleProvider {
     }
 
     fn list_models(&self) -> Result<Vec<ModelInfo>, String> {
-        let mut req = http().get(&self.list_url());
+        let mut req = http_with_timeout(Duration::from_secs(8)).get(&self.list_url());
         if let Some(key) = &self.api_key {
             req = req.set("authorization", &format!("Bearer {key}"));
         }
-        let resp = req.timeout(std::time::Duration::from_secs(8)).call();
+        let resp = req.call();
         let kind = self.kind();
         match resp {
             Ok(resp) => {
@@ -148,7 +171,11 @@ impl Provider for OpenAiCompatibleProvider {
                 }
                 Ok(out)
             }
-            Err(_) => Ok(super::catalog_models(&self.provider_id, &self.base_url, kind)),
+            Err(_) => Ok(super::catalog_models(
+                &self.provider_id,
+                &self.base_url,
+                kind,
+            )),
         }
     }
 
@@ -163,15 +190,16 @@ impl Provider for OpenAiCompatibleProvider {
         let messages: Vec<Value> = req
             .messages
             .iter()
-            .flat_map(|m| {
-                let v = message_to_openai(m);
-                match v {
-                    Value::Array(items) => items,
-                    single => vec![single],
-                }
+            .flat_map(|m| match message_to_openai(m) {
+                Value::Array(items) => items,
+                single => vec![single],
             })
             .collect();
-        let tools: Vec<Value> = req.tools.iter().map(super::openai_tool).collect();
+        let tools: Vec<Value> = if self.tools_enabled {
+            req.tools.iter().map(super::openai_tool).collect()
+        } else {
+            Vec::new()
+        };
 
         let mut body = json!({
             "model": self.model,
@@ -185,23 +213,28 @@ impl Provider for OpenAiCompatibleProvider {
         let mut body_with_usage = body.clone();
         body_with_usage["stream_options"] = json!({ "include_usage": true });
 
-        let post = |b: &Value| -> Result<ureq::Response, ureq::Error> {
-            let mut r = http().post(&self.chat_url());
+        let agent = http_with_timeout(self.timeout);
+        let post = |b: &Value| -> Result<ureq::Response, Box<ureq::Error>> {
+            let mut r = agent.post(&self.chat_url());
             if let Some(key) = &self.api_key {
                 r = r.set("authorization", &format!("Bearer {key}"));
             }
-            r.set("content-type", "application/json").send_json(b.clone())
+            if self.provider_id == "openrouter" {
+                r = r.set("x-title", "Harmus");
+            }
+            r.set("content-type", "application/json")
+                .send_json(b.clone())
+                .map_err(Box::new)
         };
 
         // Most servers accept stream_options; some local runtimes reject it.
-        let response = match post(&body_with_usage) {
+        let response = match super::send_with_retry(label, cancel, || post(&body_with_usage)) {
             Ok(r) => r,
             Err(e) => {
-                let msg = super::http_error(label, e);
-                if msg.contains("stream_options") || msg.contains("include_usage") {
-                    post(&body).map_err(|e| super::http_error(label, e))?
+                if e.contains("stream_options") || e.contains("include_usage") {
+                    super::send_with_retry(label, cancel, || post(&body))?
                 } else {
-                    return Err(msg);
+                    return Err(e);
                 }
             }
         };
@@ -210,6 +243,7 @@ impl Provider for OpenAiCompatibleProvider {
         let mut turn = AssistantTurn::default();
         // (index, id, name, accumulated arguments JSON)
         let mut partial_tools: Vec<(usize, String, String, String)> = Vec::new();
+        let mut emitted_text = false;
 
         for item in super::SseLines::new(reader, "data:") {
             if cancel.load(Ordering::Relaxed) {
@@ -220,10 +254,24 @@ impl Provider for OpenAiCompatibleProvider {
                 Ok(v) => v,
                 Err(_) => continue,
             };
-            let delta = v.pointer("/choices/0/delta").cloned().unwrap_or(Value::Null);
+            if let Some(error) = v.get("error") {
+                let message = error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("stream error");
+                return Err(format!(
+                    "{label} stream error: {}",
+                    crate::security::redact_secrets(message)
+                ));
+            }
+            let delta = v
+                .pointer("/choices/0/delta")
+                .cloned()
+                .unwrap_or(Value::Null);
             if let Some(text) = delta.get("content").and_then(Value::as_str) {
                 if !text.is_empty() {
                     turn.text.push_str(text);
+                    emitted_text = true;
                     emit(StreamEvent::TextDelta(text.to_string()));
                 }
             }
@@ -231,29 +279,42 @@ impl Provider for OpenAiCompatibleProvider {
                 for call in calls {
                     let index = call.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
                     let fnobj = call.get("function").cloned().unwrap_or(Value::Null);
-                    let name = fnobj.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
-                    let arg = fnobj.get("arguments").and_then(Value::as_str).unwrap_or_default().to_string();
+                    let name = fnobj
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let arg = fnobj
+                        .get("arguments")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
                     match partial_tools.iter_mut().find(|(i, _, _, _)| *i == index) {
-                        Some((_, _id, name_ref, args)) => {
-                            if !name.is_empty() {
-                                name_ref.push_str(&name);
+                        Some((_, _, name_ref, args)) => {
+                            if name_ref.is_empty() && !name.is_empty() {
+                                *name_ref = name;
                             }
                             args.push_str(&arg);
                         }
                         None => {
-                            let id = call.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+                            let id = call
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                                .unwrap_or_else(|| format!("call-{index}"));
                             partial_tools.push((index, id, name, arg));
                         }
                     }
                 }
             }
-            if let Some(u) = v.get("usage") {
-                turn.usage.input_tokens = u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
-                turn.usage.output_tokens = u.get("completion_tokens").and_then(Value::as_u64).unwrap_or(0);
-                emit(StreamEvent::Usage(Usage {
-                    input_tokens: turn.usage.input_tokens,
-                    output_tokens: turn.usage.output_tokens,
-                }));
+            if let Some(u) = v.get("usage").filter(|u| !u.is_null()) {
+                turn.usage.input_tokens =
+                    u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
+                turn.usage.output_tokens = u
+                    .get("completion_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                emit(StreamEvent::Usage(turn.usage));
             }
         }
 
@@ -261,9 +322,59 @@ impl Provider for OpenAiCompatibleProvider {
             if name.is_empty() {
                 continue;
             }
-            let input: Value = serde_json::from_str(&args).unwrap_or(Value::Null);
-            turn.tool_calls.push(crate::types::ToolCall { id, name, input });
+            match super::parse_tool_arguments(&args) {
+                Ok(input) => turn
+                    .tool_calls
+                    .push(crate::types::ToolCall::new(id, name, input)),
+                Err(e) => turn.tool_calls.push(crate::types::ToolCall {
+                    id,
+                    name,
+                    input: json!({}),
+                    parse_error: Some(e),
+                }),
+            }
         }
+
+        if turn.text.is_empty() && turn.tool_calls.is_empty() && turn.usage.input_tokens == 0 {
+            let _ = emitted_text;
+            return Err(super::incomplete_stream(label));
+        }
+        emit(StreamEvent::Usage(Usage {
+            input_tokens: turn.usage.input_tokens,
+            output_tokens: turn.usage.output_tokens,
+        }));
         Ok(turn)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn converts_tool_messages() {
+        let message = crate::types::Message::user_blocks(vec![ContentBlock::ToolResult {
+            tool_use_id: "call-1".into(),
+            name: "read".into(),
+            content: "contents".into(),
+            is_error: Some(false),
+        }]);
+        let value = message_to_openai(&message);
+        let array = value.as_array().unwrap();
+        assert_eq!(array[0]["role"], "tool");
+        assert_eq!(array[0]["tool_call_id"], "call-1");
+        assert!(array[0].get("is_error").is_none());
+    }
+
+    #[test]
+    fn converts_assistant_tool_calls() {
+        let message = crate::types::Message::assistant(vec![ContentBlock::ToolUse {
+            id: "c1".into(),
+            name: "read".into(),
+            input: json!({"path": "a"}),
+        }]);
+        let value = message_to_openai(&message);
+        assert_eq!(value["tool_calls"][0]["function"]["name"], "read");
+        assert!(value["content"].is_null());
     }
 }

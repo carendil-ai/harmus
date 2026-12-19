@@ -1,14 +1,46 @@
-//! Sessions: creation, message history, and JSONL persistence under
-//! `.harmus/sessions/`.
+//! Sessions: live message history, plans, change tracking, verification
+//! state, and JSONL persistence under `.harmus/sessions/`.
+//!
+//! Transcript records:
+//! - `session` — header (id, model, cwd, name, version)
+//! - `message` — one message with content blocks
+//! - `usage` — token usage for one model response
+//! - `plan` — the current plan
+//! - `compact` — a compaction (summary plus the absolute message range removed)
+//! - `meta` — a rename
+//! - `summary` — a persistent task summary
 
 use crate::context::ContextFile;
+use crate::plan::Plan;
 use crate::types::{Message, Usage};
 use crate::util::short_id;
+use crate::verify::VerificationReport;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+
+/// One file modified during the session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileChange {
+    pub path: String,
+    /// `created`, `modified`, or `deleted`.
+    pub action: String,
+    pub tool: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_bytes: Option<u64>,
+    pub at: String,
+}
 
 /// A live session.
 pub struct Session {
@@ -25,41 +57,30 @@ pub struct Session {
     pub usage: Mutex<Usage>,
     /// Path of the JSONL transcript.
     pub path: PathBuf,
+    /// Optional human-readable session name.
+    pub name: Mutex<Option<String>>,
+    /// Current plan, when the session is in planning/execution mode.
+    pub plan: Mutex<Option<Plan>>,
+    /// Files modified through tools.
+    pub changes: Mutex<Vec<FileChange>>,
+    /// Last verification report.
+    pub verification: Mutex<Option<VerificationReport>>,
+    /// Context window of the session model (tokens).
+    context_window: AtomicU64,
+    /// Number of messages ever persisted.
+    transcript_count: AtomicUsize,
+    /// Absolute transcript index of the first in-memory message.
+    history_start: AtomicUsize,
+    /// Persistent task summary carried across compactions/resumes.
+    pub task_summary: Mutex<Option<String>>,
+    /// Files read during this session (absolute path keys).
+    read_files: Mutex<HashSet<String>>,
+    /// Files with uncommitted git changes when the session started.
+    pre_dirty: Mutex<HashSet<String>>,
+    pub created_at: String,
 }
 
 impl Session {
-    /// Push a message into the history (and persist it).
-    pub fn push_message(&self, m: Message) {
-        self.persist_message(&m);
-        self.messages.lock().unwrap().push(m);
-    }
-
-    /// Append to history without persisting (for resume).
-    pub fn restore_message(&self, m: Message) {
-        self.messages.lock().unwrap().push(m);
-    }
-
-    /// Read-only snapshot of the history.
-    pub fn message_count(&self) -> usize {
-        self.messages.lock().unwrap().len()
-    }
-
-    /// The session's current model id.
-    pub fn model_id(&self) -> String {
-        self.model_id.lock().unwrap().clone()
-    }
-
-    /// Switch the model mid-session.
-    pub fn set_model_id(&self, id: &str) {
-        *self.model_id.lock().unwrap() = id.to_string();
-    }
-
-    /// Lock the message history (the agent loop holds this during model
-    /// calls; no other lock path exists).
-    pub(crate) fn lock_messages(&self) -> std::sync::MutexGuard<'_, Vec<Message>> {
-        self.messages.lock().unwrap()
-    }
-
     /// Create a session, writing the header line to the JSONL transcript.
     pub fn new(
         cwd: PathBuf,
@@ -72,16 +93,23 @@ impl Session {
         let dir = root.join(".harmus").join("sessions");
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join(format!("{id}.jsonl"));
+        let created_at = crate::util::timestamp_iso();
 
         let header = serde_json::json!({
             "type": "session",
             "id": id,
-            "createdAt": crate::util::timestamp_iso(),
+            "createdAt": created_at,
             "cwd": cwd.to_string_lossy(),
             "model": model_id,
+            "name": Value::Null,
+            "version": crate::VERSION,
             "product": format!("{} v{} by {}", crate::PRODUCT, crate::VERSION, crate::VENDOR),
         });
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
             let _ = writeln!(f, "{header}");
         }
 
@@ -97,7 +125,239 @@ impl Session {
             cancel: Arc::new(AtomicBool::new(false)),
             usage: Mutex::new(Usage::default()),
             path,
+            name: Mutex::new(None),
+            plan: Mutex::new(None),
+            changes: Mutex::new(Vec::new()),
+            verification: Mutex::new(None),
+            context_window: AtomicU64::new(crate::config::DEFAULT_CONTEXT_WINDOW),
+            transcript_count: AtomicUsize::new(0),
+            history_start: AtomicUsize::new(0),
+            task_summary: Mutex::new(None),
+            read_files: Mutex::new(HashSet::new()),
+            pre_dirty: Mutex::new(HashSet::new()),
+            created_at,
         }
+    }
+
+    /// Resume a saved session from its transcript.
+    pub fn resume(
+        path: &Path,
+        cwd: PathBuf,
+        root: PathBuf,
+        context_files: Vec<ContextFile>,
+        system_prompt: String,
+        model_override: Option<String>,
+    ) -> Result<Session, String> {
+        let transcript = load_transcript(path)?;
+        let id = transcript.id.clone().unwrap_or_else(|| {
+            path.file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default()
+        });
+        let model = model_override
+            .or(transcript.model.clone())
+            .ok_or_else(|| "session has no model recorded; pass --model".to_string())?;
+        let session = Session {
+            id,
+            cwd,
+            root,
+            model_id: Mutex::new(model),
+            messages: Mutex::new(transcript.messages.clone()),
+            context_files,
+            system_prompt,
+            file: Mutex::new(None),
+            cancel: Arc::new(AtomicBool::new(false)),
+            usage: Mutex::new(transcript.usage),
+            path: path.to_path_buf(),
+            name: Mutex::new(transcript.name.clone()),
+            plan: Mutex::new(transcript.plan.clone()),
+            changes: Mutex::new(Vec::new()),
+            verification: Mutex::new(None),
+            context_window: AtomicU64::new(crate::config::DEFAULT_CONTEXT_WINDOW),
+            transcript_count: AtomicUsize::new(transcript.message_count),
+            history_start: AtomicUsize::new(0),
+            task_summary: Mutex::new(transcript.task_summary.clone()),
+            read_files: Mutex::new(HashSet::new()),
+            pre_dirty: Mutex::new(HashSet::new()),
+            created_at: transcript.created_at.clone(),
+        };
+        session.append_record(&serde_json::json!({
+            "type": "resumed",
+            "at": crate::util::timestamp_iso(),
+            "version": crate::VERSION,
+        }));
+        Ok(session)
+    }
+
+    /// Push a message into the history (and persist it).
+    pub fn push_message(&self, m: Message) {
+        self.persist_message(&m);
+        self.messages.lock().unwrap().push(m);
+    }
+
+    /// Append to history without persisting (used by resume and compaction).
+    pub fn restore_message(&self, m: Message) {
+        self.messages.lock().unwrap().push(m);
+    }
+
+    /// A snapshot of the in-memory history.
+    pub fn messages(&self) -> Vec<Message> {
+        self.messages.lock().unwrap().clone()
+    }
+
+    /// Replace the in-memory history after a compaction.
+    pub fn replace_history(&self, messages: Vec<Message>) {
+        *self.messages.lock().unwrap() = messages;
+    }
+
+    pub fn message_count(&self) -> usize {
+        self.messages.lock().unwrap().len()
+    }
+
+    pub fn model_id(&self) -> String {
+        self.model_id.lock().unwrap().clone()
+    }
+
+    pub fn set_model_id(&self, id: &str) {
+        *self.model_id.lock().unwrap() = id.to_string();
+    }
+
+    pub(crate) fn lock_messages(&self) -> std::sync::MutexGuard<'_, Vec<Message>> {
+        self.messages.lock().unwrap()
+    }
+
+    pub fn name(&self) -> Option<String> {
+        self.name.lock().unwrap().clone()
+    }
+
+    pub fn set_name(&self, name: &str) {
+        let name = name.trim();
+        *self.name.lock().unwrap() = (!name.is_empty()).then(|| name.to_string());
+        self.append_record(&serde_json::json!({
+            "type": "meta",
+            "name": if name.is_empty() { Value::Null } else { Value::String(name.to_string()) },
+            "at": crate::util::timestamp_iso(),
+        }));
+    }
+
+    pub fn plan(&self) -> Option<Plan> {
+        self.plan.lock().unwrap().clone()
+    }
+
+    pub fn set_plan(&self, plan: Plan) {
+        self.append_record(&serde_json::json!({
+            "type": "plan",
+            "plan": plan.to_json(),
+            "at": crate::util::timestamp_iso(),
+        }));
+        *self.plan.lock().unwrap() = Some(plan);
+    }
+
+    /// Apply a plan update from the `update_plan` tool.
+    pub fn update_plan(&self, input: &Value) -> Result<Plan, String> {
+        let mut guard = self.plan.lock().unwrap();
+        let mut plan = guard
+            .clone()
+            .unwrap_or_else(|| Plan::new("task", Vec::new()));
+        plan.update_from_input(input)?;
+        self.append_record(&serde_json::json!({
+            "type": "plan",
+            "plan": plan.to_json(),
+            "at": crate::util::timestamp_iso(),
+        }));
+        *guard = Some(plan.clone());
+        Ok(plan)
+    }
+
+    /// Record a persistent task summary.
+    pub fn set_task_summary(&self, text: &str) {
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        *self.task_summary.lock().unwrap() = Some(text.to_string());
+        self.append_record(&serde_json::json!({
+            "type": "summary",
+            "text": text,
+            "at": crate::util::timestamp_iso(),
+        }));
+    }
+
+    pub fn task_summary(&self) -> Option<String> {
+        self.task_summary.lock().unwrap().clone()
+    }
+
+    /// Record a file modification.
+    pub fn record_change(
+        &self,
+        path: &Path,
+        action: &str,
+        tool: &str,
+        before: Option<&str>,
+        after: Option<&str>,
+    ) {
+        let change = FileChange {
+            path: path.to_string_lossy().to_string(),
+            action: action.to_string(),
+            tool: tool.to_string(),
+            before_hash: before.map(hash_text),
+            after_hash: after.map(hash_text),
+            before_bytes: before.map(|b| b.len() as u64),
+            after_bytes: after.map(|b| b.len() as u64),
+            at: crate::util::timestamp_iso(),
+        };
+        self.append_record(&serde_json::json!({ "type": "change", "change": change }));
+        self.changes.lock().unwrap().push(change);
+    }
+
+    pub fn changes(&self) -> Vec<FileChange> {
+        self.changes.lock().unwrap().clone()
+    }
+
+    /// Mark a file as read in this session.
+    pub fn mark_read(&self, path: &Path) {
+        self.read_files.lock().unwrap().insert(path_key(path));
+    }
+
+    pub fn was_read(&self, path: &Path) -> bool {
+        self.read_files.lock().unwrap().contains(&path_key(path))
+    }
+
+    /// Whether this session already changed a file.
+    pub fn was_changed(&self, path: &Path) -> bool {
+        let key = path_key(path);
+        self.changes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.path == key || c.path == path.to_string_lossy())
+    }
+
+    /// Record the files that were already dirty when the session started.
+    pub fn set_pre_dirty(&self, paths: Vec<PathBuf>) {
+        let mut guard = self.pre_dirty.lock().unwrap();
+        for path in paths {
+            guard.insert(path_key(&path));
+        }
+    }
+
+    pub fn is_pre_dirty(&self, path: &Path) -> bool {
+        self.pre_dirty.lock().unwrap().contains(&path_key(path))
+    }
+
+    pub fn record_verification(&self, report: &VerificationReport) {
+        self.append_record(&serde_json::json!({
+            "type": "verification",
+            "ok": report.ok,
+            "skipped": report.skipped,
+            "commands": report.commands,
+            "at": report.at,
+        }));
+        *self.verification.lock().unwrap() = Some(report.clone());
+    }
+
+    pub fn verification(&self) -> Option<VerificationReport> {
+        self.verification.lock().unwrap().clone()
     }
 
     /// Append one record to the transcript.
@@ -122,24 +382,230 @@ impl Session {
             "content": m.content,
         });
         self.append_record(&record);
+        self.transcript_count.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn add_usage(&self, u: Usage) {
         self.usage.lock().unwrap().add(u);
+        self.append_record(&serde_json::json!({
+            "type": "usage",
+            "input": u.input_tokens,
+            "output": u.output_tokens,
+        }));
+    }
+
+    pub fn usage_snapshot(&self) -> Usage {
+        *self.usage.lock().unwrap()
+    }
+
+    pub fn context_window(&self) -> u64 {
+        self.context_window.load(Ordering::Relaxed)
+    }
+
+    pub fn set_context_window(&self, window: u64) {
+        if window > 0 {
+            self.context_window.store(window, Ordering::Relaxed);
+        }
+    }
+
+    /// Record a compaction and update the absolute history window.
+    pub fn record_compaction(
+        &self,
+        summary: &str,
+        removed: usize,
+        kept: usize,
+        before: u64,
+        after: u64,
+    ) {
+        let start = self.history_start.load(Ordering::Relaxed);
+        let end = start + removed;
+        self.history_start.store(start + removed, Ordering::Relaxed);
+        self.append_record(&serde_json::json!({
+            "type": "compact",
+            "summary": summary,
+            "from": start,
+            "to": end,
+            "removed": removed,
+            "kept": kept,
+            "beforeTokens": before,
+            "afterTokens": after,
+            "at": crate::util::timestamp_iso(),
+        }));
     }
 }
 
+fn path_key(path: &Path) -> String {
+    crate::util::absolute(path).to_string_lossy().to_string()
+}
+
+fn hash_text(text: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
 /// A summarized session on disk.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionSummary {
     pub id: String,
     pub path: PathBuf,
     pub model: String,
     pub created_at: String,
+    pub updated_at: String,
     pub cwd: String,
+    pub name: Option<String>,
     pub message_count: usize,
     /// First user message text, as a preview.
     pub preview: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    /// Rendered plan progress, when the session has a plan.
+    pub plan: Option<String>,
+}
+
+/// Parsed transcript data.
+#[derive(Debug, Clone, Default)]
+pub struct Transcript {
+    pub id: Option<String>,
+    pub model: Option<String>,
+    pub name: Option<String>,
+    pub created_at: String,
+    pub cwd: Option<String>,
+    /// Full message list with compaction summaries applied.
+    pub messages: Vec<Message>,
+    pub message_count: usize,
+    pub usage: Usage,
+    pub plan: Option<Plan>,
+    pub task_summary: Option<String>,
+}
+
+/// A compaction record.
+#[derive(Debug, Clone)]
+struct Compaction {
+    summary: String,
+    from: usize,
+    to: usize,
+}
+
+/// Load a transcript, applying compaction records.
+pub fn load_transcript(path: &Path) -> Result<Transcript, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read session: {e}"))?;
+    let mut transcript = Transcript::default();
+    let mut full: Vec<Message> = Vec::new();
+    let mut compactions: Vec<Compaction> = Vec::new();
+
+    for line in text.lines() {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        match value.get("type").and_then(Value::as_str) {
+            Some("session") => {
+                transcript.id = value.get("id").and_then(Value::as_str).map(str::to_string);
+                transcript.model = value
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                transcript.name = value
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                transcript.created_at = value
+                    .get("createdAt")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                transcript.cwd = value.get("cwd").and_then(Value::as_str).map(str::to_string);
+            }
+            Some("message") => {
+                if let Some(message) = message_from_record(&value) {
+                    full.push(message);
+                }
+            }
+            Some("usage") => {
+                transcript.usage.add(Usage {
+                    input_tokens: value.get("input").and_then(Value::as_u64).unwrap_or(0),
+                    output_tokens: value.get("output").and_then(Value::as_u64).unwrap_or(0),
+                });
+            }
+            Some("plan") => {
+                if let Some(plan) = value.get("plan").and_then(Plan::from_json) {
+                    transcript.plan = Some(plan);
+                }
+            }
+            Some("meta") => {
+                transcript.name = value
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+            }
+            Some("summary") => {
+                transcript.task_summary = value
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+            }
+            Some("compact") => {
+                if let (Some(summary), Some(from), Some(to)) = (
+                    value.get("summary").and_then(Value::as_str),
+                    value.get("from").and_then(Value::as_u64),
+                    value.get("to").and_then(Value::as_u64),
+                ) {
+                    compactions.push(Compaction {
+                        summary: summary.to_string(),
+                        from: from as usize,
+                        to: to as usize,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    transcript.message_count = full.len();
+    let mut history = full;
+    // Apply compactions in transcript order using their absolute ranges.
+    let mut shift: usize = 0;
+    for compaction in compactions {
+        let from = compaction.from.saturating_sub(shift).min(history.len());
+        let to = compaction.to.saturating_sub(shift).min(history.len());
+        if from >= to {
+            continue;
+        }
+        history.drain(from..to);
+        history.insert(
+            from,
+            Message::user_text(format!(
+                "[Compacted conversation summary — earlier turns, retained for context]\n{}",
+                compaction.summary
+            )),
+        );
+        shift += (compaction.to - compaction.from).saturating_sub(1);
+    }
+    transcript.messages = history;
+    Ok(transcript)
+}
+
+fn message_from_record(value: &Value) -> Option<Message> {
+    let role = match value.get("role").and_then(Value::as_str)? {
+        "user" => crate::types::Role::User,
+        "assistant" => crate::types::Role::Assistant,
+        _ => return None,
+    };
+    let content: Vec<crate::types::ContentBlock> = value
+        .get("content")
+        .cloned()
+        .unwrap_or_default()
+        .as_array()
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(|c| serde_json::from_value(c.clone()).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(Message { role, content })
 }
 
 /// List saved sessions under a project root, newest first.
@@ -159,34 +625,78 @@ pub fn list_sessions(root: &Path) -> Vec<SessionSummary> {
             out.push(sum);
         }
     }
-    out.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    out.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+    });
     out
 }
 
 fn summarize(path: &Path) -> Option<SessionSummary> {
     let text = std::fs::read_to_string(path).ok()?;
-    let mut id = path.file_stem()?.to_string_lossy().to_string();
-    let mut model = String::new();
-    let mut created_at = String::new();
-    let mut cwd = String::new();
-    let mut count = 0usize;
-    let mut preview = String::new();
+    let mut summary = SessionSummary {
+        id: path.file_stem()?.to_string_lossy().to_string(),
+        path: path.to_path_buf(),
+        model: String::new(),
+        created_at: String::new(),
+        updated_at: String::new(),
+        cwd: String::new(),
+        name: None,
+        message_count: 0,
+        preview: String::new(),
+        input_tokens: 0,
+        output_tokens: 0,
+        plan: None,
+    };
     for line in text.lines() {
-        let v: Value = match serde_json::from_str(line) {
-            Ok(v) => v,
-            Err(_) => continue,
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            continue;
         };
-        match v.get("type").and_then(Value::as_str) {
+        match value.get("type").and_then(Value::as_str) {
             Some("session") => {
-                id = v.get("id").and_then(Value::as_str).unwrap_or(&id).to_string();
-                model = v.get("model").and_then(Value::as_str).unwrap_or_default().to_string();
-                created_at = v.get("createdAt").and_then(Value::as_str).unwrap_or_default().to_string();
-                cwd = v.get("cwd").and_then(Value::as_str).unwrap_or_default().to_string();
+                summary.id = value
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&summary.id)
+                    .to_string();
+                summary.model = value
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                summary.created_at = value
+                    .get("createdAt")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                summary.cwd = value
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                summary.name = value
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+            }
+            Some("meta") => {
+                if let Some(at) = value.get("at").and_then(Value::as_str) {
+                    summary.updated_at = at.to_string();
+                }
+                if value.get("name").is_some() {
+                    summary.name = value
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                }
             }
             Some("message") => {
-                count += 1;
-                if preview.is_empty() && v.get("role").and_then(Value::as_str) == Some("user") {
-                    preview = v
+                summary.message_count += 1;
+                if summary.preview.is_empty()
+                    && value.get("role").and_then(Value::as_str) == Some("user")
+                {
+                    summary.preview = value
                         .pointer("/content/0/text")
                         .and_then(Value::as_str)
                         .unwrap_or_default()
@@ -195,36 +705,156 @@ fn summarize(path: &Path) -> Option<SessionSummary> {
                         .collect();
                 }
             }
+            Some("usage") => {
+                summary.input_tokens += value.get("input").and_then(Value::as_u64).unwrap_or(0);
+                summary.output_tokens += value.get("output").and_then(Value::as_u64).unwrap_or(0);
+            }
+            Some("plan") => {
+                if let Some(plan) = value.get("plan").and_then(Plan::from_json) {
+                    summary.plan = Some(plan.summary_line());
+                }
+            }
             _ => {}
         }
     }
-    Some(SessionSummary { id, path: path.to_path_buf(), model, created_at, cwd, message_count: count, preview })
+    if summary.updated_at.is_empty() {
+        summary.updated_at = summary.created_at.clone();
+    }
+    Some(summary)
 }
 
-/// Read a session transcript back into messages (for resume).
-pub fn load_messages(path: &Path) -> Result<Vec<Message>, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read session: {e}"))?;
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let v: Value = match serde_json::from_str(line) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        if v.get("type").and_then(Value::as_str) != Some("message") {
-            continue;
-        }
-        let role = match v.get("role").and_then(Value::as_str) {
-            Some("user") => crate::types::Role::User,
-            Some("assistant") => crate::types::Role::Assistant,
-            _ => continue,
-        };
-        let content: Vec<crate::types::ContentBlock> =
-            v.get("content").cloned().unwrap_or_default().as_array().map(|a| a.to_vec()).map(|vals| {
-                vals.into_iter().filter_map(|c| serde_json::from_value(c).ok()).collect()
-            }).unwrap_or_default();
-        out.push(Message { role, content });
+/// Find a session by full id or unique id prefix.
+pub fn find_session(root: &Path, id_or_prefix: &str) -> Option<SessionSummary> {
+    list_sessions(root)
+        .into_iter()
+        .find(|s| s.id == id_or_prefix || s.id.starts_with(id_or_prefix))
+}
+
+/// Rename a saved session by appending a meta record.
+pub fn rename_session(
+    root: &Path,
+    id_or_prefix: &str,
+    name: &str,
+) -> Result<SessionSummary, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("session name must not be empty".into());
     }
-    Ok(out)
+    if name.chars().count() > 120 {
+        return Err("session name is too long (max 120 characters)".into());
+    }
+    let session = find_session(root, id_or_prefix)
+        .ok_or_else(|| format!("no session matching `{id_or_prefix}`"))?;
+    let record = serde_json::json!({
+        "type": "meta",
+        "name": name,
+        "at": crate::util::timestamp_iso(),
+    });
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&session.path)
+        .map_err(|e| format!("cannot open session: {e}"))?;
+    writeln!(file, "{record}").map_err(|e| format!("cannot write session: {e}"))?;
+    find_session(root, &session.id).ok_or_else(|| "session vanished".into())
+}
+
+/// Delete a saved session. Only files inside `.harmus/sessions/` are removed.
+pub fn delete_session(root: &Path, id_or_prefix: &str) -> Result<SessionSummary, String> {
+    let session = find_session(root, id_or_prefix)
+        .ok_or_else(|| format!("no session matching `{id_or_prefix}`"))?;
+    let sessions_dir = crate::util::absolute(&root.join(".harmus").join("sessions"));
+    let path = crate::util::absolute(&session.path);
+    if !path.starts_with(&sessions_dir)
+        || path.extension().and_then(|e| e.to_str()) != Some("jsonl")
+    {
+        return Err("refusing to delete a file outside .harmus/sessions".into());
+    }
+    std::fs::remove_file(&path).map_err(|e| format!("cannot delete session: {e}"))?;
+    Ok(session)
+}
+
+/// A search hit inside a session.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionMatch {
+    pub id: String,
+    pub path: PathBuf,
+    pub role: String,
+    pub line: usize,
+    pub text: String,
+}
+
+/// Search saved session transcripts for a case-insensitive substring.
+pub fn search_sessions(root: &Path, query: &str, limit: usize) -> Vec<SessionMatch> {
+    let needle = query.trim().to_lowercase();
+    let mut out = Vec::new();
+    if needle.is_empty() {
+        return out;
+    }
+    for summary in list_sessions(root) {
+        if summary
+            .name
+            .as_deref()
+            .is_some_and(|name| name.to_lowercase().contains(&needle))
+        {
+            out.push(SessionMatch {
+                id: summary.id.clone(),
+                path: summary.path.clone(),
+                role: "name".into(),
+                line: 1,
+                text: summary.name.clone().unwrap_or_default(),
+            });
+            if out.len() >= limit {
+                return out;
+            }
+        }
+        let Ok(text) = std::fs::read_to_string(&summary.path) else {
+            continue;
+        };
+        for (index, line) in text.lines().enumerate() {
+            if out.len() >= limit {
+                return out;
+            }
+            let Ok(value) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            if value.get("type").and_then(Value::as_str) != Some("message") {
+                continue;
+            }
+            let role = value
+                .get("role")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let mut haystack = String::new();
+            if let Some(blocks) = value.get("content").and_then(Value::as_array) {
+                for block in blocks {
+                    if let Some(text) = block.get("text").and_then(Value::as_str) {
+                        haystack.push_str(text);
+                    } else if let Some(content) = block.get("content").and_then(Value::as_str) {
+                        haystack.push_str(content);
+                    }
+                }
+            }
+            if haystack.to_lowercase().contains(&needle) {
+                let snippet: String = haystack.chars().take(200).collect();
+                out.push(SessionMatch {
+                    id: summary.id.clone(),
+                    path: summary.path.clone(),
+                    role,
+                    line: index + 1,
+                    text: snippet,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Read a session transcript back into messages (all messages, no
+/// compaction applied).
+pub fn load_messages(path: &Path) -> Result<Vec<Message>, String> {
+    Ok(load_transcript(path)?.messages)
 }
 
 #[cfg(test)]
@@ -232,21 +862,180 @@ mod tests {
     use super::*;
     use crate::types::ContentBlock;
 
+    fn root() -> PathBuf {
+        let root = std::env::temp_dir().join(format!("harmus-sess-{}", crate::util::short_id()));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
     #[test]
     fn session_roundtrip() {
-        let root = std::env::temp_dir().join(format!("harmus-sess-{}", crate::util::short_id()));
-        let s = Session::new(root.clone(), root.clone(), "mock/echo".into(), vec![], "sys".into());
+        let root = root();
+        let s = Session::new(
+            root.clone(),
+            root.clone(),
+            "mock/echo".into(),
+            vec![],
+            "sys".into(),
+        );
         let m = Message::user_text("hello");
         s.persist_message(&m);
+        s.add_usage(Usage {
+            input_tokens: 10,
+            output_tokens: 5,
+        });
 
         let listed = list_sessions(&root);
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].preview, "hello");
         assert_eq!(listed[0].model, "mock/echo");
+        assert_eq!(listed[0].input_tokens, 10);
 
         let loaded = load_messages(&s.path).unwrap();
         assert_eq!(loaded.len(), 1);
         assert!(matches!(&loaded[0].content[0], ContentBlock::Text { text } if text == "hello"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn plan_and_name_are_persisted() {
+        let root = root();
+        let s = Session::new(
+            root.clone(),
+            root.clone(),
+            "mock/echo".into(),
+            vec![],
+            "sys".into(),
+        );
+        s.push_message(Message::user_text("do the thing"));
+        s.set_name("refactor parser");
+        s.set_plan(crate::plan::Plan::new(
+            "refactor",
+            vec![crate::plan::PlanStep {
+                title: "read".into(),
+                status: crate::plan::StepStatus::Pending,
+                note: String::new(),
+            }],
+        ));
+        s.set_task_summary("parser refactor in progress");
+
+        let listed = list_sessions(&root);
+        assert_eq!(listed[0].name.as_deref(), Some("refactor parser"));
+
+        let resumed = Session::resume(
+            &s.path,
+            root.clone(),
+            root.clone(),
+            vec![],
+            "sys".into(),
+            Some("mock/echo".into()),
+        )
+        .unwrap();
+        assert_eq!(resumed.message_count(), 1);
+        assert_eq!(resumed.plan().unwrap().steps.len(), 1);
+        assert_eq!(
+            resumed.task_summary().as_deref(),
+            Some("parser refactor in progress")
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn rename_search_and_delete() {
+        let root = root();
+        let s = Session::new(
+            root.clone(),
+            root.clone(),
+            "mock/echo".into(),
+            vec![],
+            "sys".into(),
+        );
+        s.push_message(Message::user_text("investigate the flaky test"));
+        s.push_message(Message::assistant(vec![ContentBlock::text(
+            "found a race in worker.rs",
+        )]));
+
+        let renamed = rename_session(&root, &s.id[..6], "flaky test").unwrap();
+        assert_eq!(renamed.name.as_deref(), Some("flaky test"));
+
+        let matches = search_sessions(&root, "race", 10);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].role, "assistant");
+        let by_name = search_sessions(&root, "flaky", 10);
+        assert!(by_name.iter().any(|m| m.role == "name"));
+
+        let deleted = delete_session(&root, &s.id).unwrap();
+        assert_eq!(deleted.id, s.id);
+        assert!(list_sessions(&root).is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn compaction_records_apply_on_resume() {
+        let root = root();
+        let s = Session::new(
+            root.clone(),
+            root.clone(),
+            "mock/echo".into(),
+            vec![],
+            "sys".into(),
+        );
+        for i in 0..6 {
+            s.push_message(Message::user_text(format!("request {i}")));
+            s.push_message(Message::assistant(vec![ContentBlock::text(format!(
+                "answer {i}"
+            ))]));
+        }
+        let kept = s.messages()[4..].to_vec();
+        s.replace_history(kept);
+        s.record_compaction("earlier work", 4, 8, 100, 50);
+        let resumed = Session::resume(
+            &s.path,
+            root.clone(),
+            root.clone(),
+            vec![],
+            "sys".into(),
+            Some("mock/echo".into()),
+        )
+        .unwrap();
+        let history = resumed.messages();
+        assert_eq!(history.len(), 9);
+        assert!(
+            matches!(&history[0].content[0], ContentBlock::Text { text } if text.contains("earlier work"))
+        );
+        assert_eq!(resumed.message_count(), 9);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn tracks_file_changes_and_reads() {
+        let root = root();
+        let s = Session::new(
+            root.clone(),
+            root.clone(),
+            "mock/echo".into(),
+            vec![],
+            "sys".into(),
+        );
+        s.record_change(
+            Path::new("src/a.rs"),
+            "modified",
+            "edit",
+            Some("old"),
+            Some("new"),
+        );
+        assert_eq!(s.changes().len(), 1);
+        assert_ne!(s.changes()[0].before_hash, s.changes()[0].after_hash);
+        assert!(s.was_changed(Path::new("src/a.rs")));
+
+        let file = root.join("read.txt");
+        std::fs::write(&file, "x").unwrap();
+        assert!(!s.was_read(&file));
+        s.mark_read(&file);
+        assert!(s.was_read(&file));
+
+        s.set_pre_dirty(vec![file.clone()]);
+        assert!(s.is_pre_dirty(&file));
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -5,76 +5,173 @@
 import { CoreBridge } from "../core-bridge.ts";
 import { findCore } from "../binaries.ts";
 import { readFileSync, existsSync } from "node:fs";
-import { bold, dim, accent } from "../ansi.ts";
+import { bold, dim, accent, green, red } from "../ansi.ts";
+import { cmdAsk } from "./ask.ts";
+
+interface SessionSummary {
+        id: string;
+        path: string;
+        model: string;
+        createdAt: string;
+        updatedAt: string;
+        cwd: string;
+        name?: string | null;
+        messageCount: number;
+        preview: string;
+        inputTokens: number;
+        outputTokens: number;
+        plan?: string | null;
+}
+
+function flag(args: string[], name: string): string | undefined {
+        const i = args.indexOf(name);
+        return i >= 0 ? args[i + 1] : undefined;
+}
 
 export async function cmdContext(args: string[]): Promise<number> {
-	const cwd = args.includes("--cwd") ? args[args.indexOf("--cwd") + 1] : process.cwd();
-	const bridge = new CoreBridge(findCore(), cwd);
-	await bridge.start();
-	const result = await bridge.request("context.load", { cwd });
-	await bridge.shutdown();
+        const cwd = flag(args, "--cwd") ?? process.cwd();
+        const bridge = new CoreBridge(findCore(), cwd);
+        await bridge.start();
+        const result = await bridge.request("context.load", { cwd });
+        await bridge.shutdown();
 
-	const files: Array<{ path: string; role: string }> = result.files ?? [];
-	console.log(bold(`markdown context for ${cwd}`));
-	if (files.length === 0) {
-		console.log(dim("  (none — create harmus.md, or run `harmus init`)"));
-		return 0;
-	}
-	for (const f of files) {
-		console.log(`  ${accent(f.role.padEnd(14))} ${f.path}`);
-	}
-	if (args.includes("--render")) {
-		for (const f of files) {
-			console.log(`\n${dim(`── ${f.path} ──`)}`);
-			if (existsSync(f.path)) console.log(readFileSync(f.path, "utf8"));
-		}
-	}
-	return 0;
+        const files: Array<{ path: string; role: string }> = result.files ?? [];
+        console.log(bold(`markdown context for ${cwd}`));
+        if (files.length === 0) {
+                console.log(dim("  (none — create harmus.md, or run `harmus init`)"));
+                return 0;
+        }
+        for (const f of files) {
+                console.log(`  ${accent(f.role.padEnd(14))} ${f.path}`);
+        }
+        if (args.includes("--render")) {
+                for (const f of files) {
+                        console.log(`\n${dim(`── ${f.path} ──`)}`);
+                        if (existsSync(f.path)) console.log(readFileSync(f.path, "utf8"));
+                }
+        }
+        return 0;
 }
 
 export async function cmdSessions(args: string[]): Promise<number> {
-	const cwd = args.includes("--cwd") ? args[args.indexOf("--cwd") + 1] : process.cwd();
-	const bridge = new CoreBridge(findCore(), cwd);
-	await bridge.start();
-	const result = await bridge.request("session.list", { cwd });
-	await bridge.shutdown();
+        const cwd = flag(args, "--cwd") ?? process.cwd();
+        const action = args[0] && !args[0].startsWith("-") ? args[0] : "list";
+        const id = action !== "list" ? args[1] : undefined;
 
-	const sessions: Array<{ id: string; model: string; createdAt: string; messages: number; preview: string; path: string }> =
-		result.sessions ?? [];
-	if (args[0] === "show" && args[1]) {
-		const path = sessions.find((s) => s.id.startsWith(args[1]))?.path ?? args[1];
-		if (!existsSync(path)) {
-			console.error(`harmus sessions show: not found: ${path}`);
-			return 1;
-		}
-		for (const line of readFileSync(path, "utf8").split("\n")) {
-			if (!line.trim()) continue;
-			try {
-				const rec = JSON.parse(line);
-				if (rec.type === "message") {
-					for (const block of rec.content ?? []) {
-						if (block.type === "text") console.log(`${rec.role === "user" ? "›" : "‹"} ${block.text}`);
-						else if (block.type === "tool_use")
-							console.log(dim(`  ● ${block.name} ${JSON.stringify(block.input).slice(0, 120)}`));
-						else if (block.type === "tool_result")
-							console.log(dim(`  ↳ ${String(block.content).split("\n")[0].slice(0, 140)}`));
-					}
-				}
-			} catch {
-				/* skip */
-			}
-		}
-		return 0;
-	}
+        const bridge = new CoreBridge(findCore(), cwd);
+        await bridge.start();
+        try {
+                if (action === "list") {
+                        const result = await bridge.request("session.list", { cwd });
+                        const sessions: SessionSummary[] = result.sessions ?? [];
+                        console.log(bold("saved sessions (.harmus/sessions)"));
+                        if (sessions.length === 0) {
+                                console.log(dim("  (none yet — sessions are created by harmus ask / harmus tui)"));
+                                return 0;
+                        }
+                        for (const s of sessions.slice(0, 30)) {
+                                const tokens = (s.inputTokens ?? 0) + (s.outputTokens ?? 0);
+                                const label = s.name ?? s.model;
+                                console.log(
+                                        `  ${s.id}  ${dim(label.slice(0, 30).padEnd(30))} ${String(s.messageCount).padStart(4)} msgs  ${String(tokens).padStart(7)} tok  ${dim((s.preview ?? "").slice(0, 50))}`,
+                                );
+                                if (s.plan) console.log(`  ${" ".repeat(s.id.length)}  ${accent(s.plan)}`);
+                        }
+                        console.log(dim("\nshow: harmus sessions show <id> · resume: harmus sessions resume <id>"));
+                        return 0;
+                }
 
-	console.log(bold("saved sessions (.harmus/sessions)"));
-	if (sessions.length === 0) {
-		console.log(dim("  (none yet — sessions are created by harmus ask / harmus tui)"));
-		return 0;
-	}
-	for (const s of sessions.slice(0, 30)) {
-		console.log(`  ${s.id}  ${dim(s.model.padEnd(30))} ${String(s.messages).padStart(4)} msgs  ${dim(s.preview.slice(0, 60))}`);
-	}
-	console.log(dim(`\nreplay one:  harmus sessions show <id>`));
-	return 0;
+                if (!id) {
+                        console.error(`harmus sessions ${action}: missing session id`);
+                        return 2;
+                }
+
+                if (action === "show") {
+                        const result = await bridge.request("session.list", { cwd });
+                        const sessions: SessionSummary[] = result.sessions ?? [];
+                        const found = sessions.find((s) => s.id === id || s.id.startsWith(id));
+                        if (!found) {
+                                console.error(`harmus sessions show: no session matching ${id}`);
+                                return 1;
+                        }
+                        const loaded = await bridge.request("session.load", { path: found.path });
+                        for (const message of loaded.messages ?? []) {
+                                for (const block of message.content ?? []) {
+                                        if (block.type === "text") {
+                                                console.log(`${message.role === "user" ? "›" : "‹"} ${block.text}`);
+                                        } else if (block.type === "tool_use") {
+                                                console.log(dim(`  ● ${block.name} ${JSON.stringify(block.input).slice(0, 120)}`));
+                                        } else if (block.type === "tool_result") {
+                                                console.log(dim(`  ↳ ${String(block.content).split("\n")[0].slice(0, 140)}`));
+                                        }
+                                }
+                        }
+                        if (loaded.plan) console.log(accent(`\nplan: ${loaded.plan.goal}`));
+                        return 0;
+                }
+
+                if (action === "search") {
+                        const result = await bridge.request("session.search", { cwd, query: id, limit: 100 });
+                        const matches: Array<{ id: string; role: string; line: number; text: string }> = result.matches ?? [];
+                        if (matches.length === 0) console.log("(no matches)");
+                        for (const m of matches) {
+                                console.log(`${m.id} [${m.role}] line ${m.line}: ${m.text}`);
+                        }
+                        return 0;
+                }
+
+                if (action === "rename") {
+                        const name = args[2];
+                        if (!name) {
+                                console.error("harmus sessions rename <id> <name>");
+                                return 2;
+                        }
+                        const result = await bridge.request("session.rename", { cwd, id, name });
+                        console.log(green(`✓ renamed ${result.session.id} → ${name}`));
+                        return 0;
+                }
+
+                if (action === "delete") {
+                        const result = await bridge.request("session.delete", { cwd, id });
+                        console.log(green(`✓ deleted ${result.deleted}`));
+                        return 0;
+                }
+
+                if (action === "stats") {
+                        const result = await bridge.request("session.list", { cwd });
+                        const sessions: SessionSummary[] = result.sessions ?? [];
+                        const found = sessions.find((s) => s.id === id || s.id.startsWith(id));
+                        if (!found) {
+                                console.error(`harmus sessions stats: no session matching ${id}`);
+                                return 1;
+                        }
+                        console.log(`session      : ${found.id}`);
+                        if (found.name) console.log(`name         : ${found.name}`);
+                        console.log(`model        : ${found.model}`);
+                        console.log(`messages     : ${found.messageCount}`);
+                        console.log(`tokens       : ${found.inputTokens} in / ${found.outputTokens} out`);
+                        console.log(`created      : ${found.createdAt}`);
+                        console.log(`updated      : ${found.updatedAt}`);
+                        if (found.plan) console.log(`plan         : ${found.plan}`);
+                        console.log(`transcript   : ${found.path}`);
+                        return 0;
+                }
+
+                if (action === "resume") {
+                        await bridge.shutdown();
+                        const prompt = args.slice(2).join(" ").trim();
+                        const passthrough = ["--resume", id, "--cwd", cwd];
+                        if (prompt) passthrough.push(prompt);
+                        return cmdAsk(passthrough);
+                }
+
+                console.error(`harmus sessions: unknown action ${action}`);
+                console.error("  use: list, show <id>, search <query>, rename <id> <name>, delete <id>, stats <id>, resume <id> [prompt]");
+                return 2;
+        } catch (e) {
+                console.error(`${red("harmus:")} ${String(e)}`);
+                return 1;
+        } finally {
+                await bridge.shutdown().catch(() => {});
+        }
 }

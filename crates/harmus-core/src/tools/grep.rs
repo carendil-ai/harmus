@@ -33,7 +33,10 @@ impl Tool for GrepTool {
         let Some(pattern) = str_field(input, "pattern") else {
             return ToolResult::err("grep: missing required field `pattern`");
         };
-        let ignore_case = input.get("ignore_case").and_then(Value::as_bool).unwrap_or(false);
+        let ignore_case = input
+            .get("ignore_case")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let regex = Regex::new(&pattern).or_else(|e| {
             if ignore_case {
                 Regex::new(&format!("(?i){pattern}"))
@@ -47,7 +50,10 @@ impl Tool for GrepTool {
         };
 
         let glob_filter = match str_field(input, "glob") {
-            Some(g) => match globset::GlobBuilder::new(&g).literal_separator(true).build() {
+            Some(g) => match globset::GlobBuilder::new(&g)
+                .literal_separator(true)
+                .build()
+            {
                 Ok(m) => Some(m.compile_matcher()),
                 Err(e) => return ToolResult::err(format!("grep: invalid glob `{g}`: {e}")),
             },
@@ -55,29 +61,51 @@ impl Tool for GrepTool {
         };
 
         let target = match str_field(input, "path") {
-            Some(p) => resolve_path(&p, &ctx.cwd),
+            Some(p) => match ctx.resolve(&p) {
+                Ok(path) => path,
+                Err(e) => return ToolResult::err(format!("grep: {e}")),
+            },
             None => ctx.cwd.clone(),
         };
 
         if target.is_file() {
-            let matches = grep_file(&target, &regex, glob_filter.as_ref(), target.parent().unwrap_or(ctx.cwd.as_path()), MAX_MATCHES).unwrap_or_default();
+            let matches = grep_file(
+                &target,
+                &regex,
+                glob_filter.as_ref(),
+                target.parent().unwrap_or(ctx.cwd.as_path()),
+                MAX_MATCHES,
+            )
+            .unwrap_or_default();
             return finish(matches, target.display().to_string());
         }
         if !target.is_dir() {
-            return ToolResult::err(format!("grep: no such file or directory: {}", target.display()));
+            return ToolResult::err(format!(
+                "grep: no such file or directory: {}",
+                target.display()
+            ));
         }
 
         let files = crate::ignore::walk_files(&target);
         let mut matches = Vec::new();
         'outer: for rel in files {
             if let Some(g) = &glob_filter {
-                let file_name = rel.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+                let file_name = rel
+                    .file_name()
+                    .map(|f| f.to_string_lossy().to_string())
+                    .unwrap_or_default();
                 if !g.is_match(&rel) && !g.is_match(file_name.as_str()) {
                     continue;
                 }
             }
             let abs = target.join(&rel);
-            if let Some(found) = grep_file(&abs, &regex, None, &target, MAX_MATCHES.saturating_sub(matches.len()).min(MAX_MATCHES)) {
+            if let Some(found) = grep_file(
+                &abs,
+                &regex,
+                None,
+                &target,
+                MAX_MATCHES.saturating_sub(matches.len()).min(MAX_MATCHES),
+            ) {
                 matches.extend(found);
                 if matches.len() >= MAX_MATCHES {
                     break 'outer;
@@ -110,7 +138,10 @@ fn grep_file(
     root: &std::path::Path,
     limit: usize,
 ) -> Option<Vec<String>> {
-    let name = abs.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let name = abs
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
     if let Some(g) = glob_filter {
         if !g.is_match(&name) && !g.is_match(abs.to_string_lossy().as_ref()) {
             return None;
@@ -118,12 +149,35 @@ fn grep_file(
     }
     // Skip obviously binary files fast (extension-based heuristic).
     if let Some(ext) = abs.extension().and_then(|e| e.to_str()) {
-        if matches!(ext, "png" | "jpg" | "jpeg" | "gif" | "webp" | "pdf" | "zip" | "gz" | "tar" | "exe" | "dll" | "so" | "wasm" | "ico" | "woff" | "woff2" | "ttf" | "otf") {
+        if matches!(
+            ext,
+            "png"
+                | "jpg"
+                | "jpeg"
+                | "gif"
+                | "webp"
+                | "pdf"
+                | "zip"
+                | "gz"
+                | "tar"
+                | "exe"
+                | "dll"
+                | "so"
+                | "wasm"
+                | "ico"
+                | "woff"
+                | "woff2"
+                | "ttf"
+                | "otf"
+        ) {
             return None;
         }
     }
     let file = std::fs::File::open(abs).ok()?;
-    let rel = abs.strip_prefix(root).map(|r| r.to_path_buf()).unwrap_or_else(|_| abs.to_path_buf());
+    let rel = abs
+        .strip_prefix(root)
+        .map(|r| r.to_path_buf())
+        .unwrap_or_else(|_| abs.to_path_buf());
     let mut out = Vec::new();
     let reader = BufReader::new(file);
     for (i, line) in reader.lines().enumerate() {
@@ -144,7 +198,6 @@ fn grep_file(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
 
     #[test]
     fn greps_with_ignore_rules() {
@@ -155,7 +208,7 @@ mod tests {
         std::fs::write(dir.join("vendored/b.ts"), "needle").unwrap();
         std::fs::write(dir.join(".harmusignore"), "vendored/\n").unwrap();
 
-        let c = ToolCtx { cwd: dir.clone(), root: dir.clone(), cancel: Arc::new(AtomicBool::new(false)), env: vec![] };
+        let c = ToolCtx::new(dir.clone(), dir.clone());
         let r = GrepTool.execute(&json!({ "pattern": "needle" }), &c);
         assert!(!r.error, "{}", r.output);
         assert!(r.output.contains("src/a.ts:1"));

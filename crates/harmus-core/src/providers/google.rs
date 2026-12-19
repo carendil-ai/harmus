@@ -4,22 +4,37 @@ use super::*;
 use crate::types::{ContentBlock, ModelInfo, Role};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 pub struct GoogleProvider {
     pub base_url: String,
     pub api_key: Option<String>,
     pub model: String,
+    pub timeout: Duration,
+    pub tools_enabled: bool,
 }
 
 impl GoogleProvider {
-    pub fn new(base_url: String, api_key: Option<String>, model: String) -> Self {
-        GoogleProvider { base_url, api_key, model }
+    pub fn new(
+        base_url: String,
+        api_key: Option<String>,
+        model: String,
+        timeout: Duration,
+        tools_enabled: bool,
+    ) -> Self {
+        GoogleProvider {
+            base_url,
+            api_key,
+            model,
+            timeout,
+            tools_enabled,
+        }
     }
 
     fn key(&self) -> Result<String, String> {
-        self.api_key
-            .clone()
-            .ok_or_else(|| "missing API key: set GEMINI_API_KEY (or HARMUS_GEMINI_API_KEY)".to_string())
+        self.api_key.clone().ok_or_else(|| {
+            "missing API key: set GEMINI_API_KEY (or HARMUS_GEMINI_API_KEY)".to_string()
+        })
     }
 }
 
@@ -46,8 +61,11 @@ impl Provider for GoogleProvider {
 
     fn list_models(&self) -> Result<Vec<ModelInfo>, String> {
         let key = self.key()?;
-        let url = format!("{}/v1beta/models?key={key}", self.base_url.trim_end_matches('/'));
-        let resp = http().get(&url).call();
+        let url = format!(
+            "{}/v1beta/models?key={key}",
+            self.base_url.trim_end_matches('/')
+        );
+        let resp = http_with_timeout(Duration::from_secs(8)).get(&url).call();
         match resp {
             Ok(resp) => {
                 let body: Value = resp.into_json().map_err(|e| e.to_string())?;
@@ -80,7 +98,11 @@ impl Provider for GoogleProvider {
                 }
                 Ok(out)
             }
-            Err(_) => Ok(super::catalog_models("google", &self.base_url, ProviderKind::Api)),
+            Err(_) => Ok(super::catalog_models(
+                "google",
+                &self.base_url,
+                ProviderKind::Api,
+            )),
         }
     }
 
@@ -122,33 +144,41 @@ impl Provider for GoogleProvider {
             })
             .collect();
 
-        let tools: Vec<Value> = req
-            .tools
-            .iter()
-            .map(|t| {
-                json!({
-                    "name": t.name,
-                    "description": t.description,
-                    "parameters": {
-                        "type": "object",
-                        "properties": t.input_schema.get("properties").cloned().unwrap_or(json!({})),
-                    }
+        let tools: Vec<Value> = if self.tools_enabled {
+            req.tools
+                .iter()
+                .map(|t| {
+                    json!({
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": {
+                            "type": "object",
+                            "properties": t.input_schema.get("properties").cloned().unwrap_or(json!({})),
+                        }
+                    })
                 })
-            })
-            .collect();
+                .collect()
+        } else {
+            Vec::new()
+        };
 
-        let body = json!({
+        let mut body = json!({
             "systemInstruction": { "parts": [{ "text": req.system }] },
             "contents": contents,
-            "tools": [{ "functionDeclarations": tools }],
             "generationConfig": { "maxOutputTokens": req.max_tokens },
         });
+        if !tools.is_empty() {
+            body["tools"] = json!([{ "functionDeclarations": tools }]);
+        }
 
-        let response = http()
-            .post(&url)
-            .set("content-type", "application/json")
-            .send_json(body)
-            .map_err(|e| super::http_error("google", e))?;
+        let agent = http_with_timeout(self.timeout);
+        let response = super::send_with_retry("google", cancel, || {
+            agent
+                .post(&url)
+                .set("content-type", "application/json")
+                .send_json(body.clone())
+                .map_err(Box::new)
+        })?;
 
         let reader = std::io::BufReader::new(response.into_reader());
         let mut turn = AssistantTurn::default();
@@ -163,29 +193,67 @@ impl Provider for GoogleProvider {
                 Ok(v) => v,
                 Err(_) => continue,
             };
-            if let Some(parts) = v.pointer("/candidates/0/content/parts").and_then(Value::as_array) {
+            if let Some(parts) = v
+                .pointer("/candidates/0/content/parts")
+                .and_then(Value::as_array)
+            {
                 for part in parts {
                     if let Some(text) = part.get("text").and_then(Value::as_str) {
                         turn.text.push_str(text);
                         emit(StreamEvent::TextDelta(text.to_string()));
                     }
                     if let Some(fc) = part.get("functionCall") {
-                        let name = fc.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
-                        let args = fc.get("args").cloned().unwrap_or(json!({}));
+                        let name = fc
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        let raw_args = fc.get("args").cloned().unwrap_or(json!({}));
                         call_seq += 1;
-                        turn.tool_calls.push(crate::types::ToolCall {
-                            id: format!("gemini-{call_seq}"),
-                            name,
-                            input: args,
-                        });
+                        let id = format!("gemini-{call_seq}");
+                        match raw_args {
+                            Value::String(text) => match super::parse_tool_arguments(&text) {
+                                Ok(input) => turn
+                                    .tool_calls
+                                    .push(crate::types::ToolCall::new(id, name, input)),
+                                Err(e) => turn.tool_calls.push(crate::types::ToolCall {
+                                    id,
+                                    name,
+                                    input: json!({}),
+                                    parse_error: Some(e),
+                                }),
+                            },
+                            other => turn
+                                .tool_calls
+                                .push(crate::types::ToolCall::new(id, name, other)),
+                        }
                     }
                 }
             }
+            if let Some(error) = v.get("error") {
+                let message = error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("stream error");
+                return Err(format!(
+                    "google stream error: {}",
+                    crate::security::redact_secrets(message)
+                ));
+            }
             if let Some(u) = v.get("usageMetadata") {
-                turn.usage.input_tokens = u.get("promptTokenCount").and_then(Value::as_u64).unwrap_or(0);
-                turn.usage.output_tokens = u.get("candidatesTokenCount").and_then(Value::as_u64).unwrap_or(0);
+                turn.usage.input_tokens = u
+                    .get("promptTokenCount")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                turn.usage.output_tokens = u
+                    .get("candidatesTokenCount")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
                 emit(StreamEvent::Usage(turn.usage));
             }
+        }
+        if turn.text.is_empty() && turn.tool_calls.is_empty() && turn.usage.input_tokens == 0 {
+            return Err(super::incomplete_stream("google"));
         }
         Ok(turn)
     }

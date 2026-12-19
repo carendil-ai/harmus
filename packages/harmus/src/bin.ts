@@ -16,7 +16,8 @@
  *   harmus version
  */
 
-import { VERSION, PRODUCT, VENDOR } from "./binaries.ts";
+import { spawnSync } from "node:child_process";
+import { VERSION, PRODUCT, VENDOR, findCore } from "./binaries.ts";
 import { cmdAsk, cmdRun } from "./cli/ask.ts";
 import { cmdTui } from "./cli/tui.ts";
 import { cmdModels, cmdModelsLocal } from "./cli/models.ts";
@@ -35,14 +36,24 @@ ${accent("COMMANDS")}
   tui [args]         interactive TUI, passing args to harmus-tui
   ask <prompt>       one-shot agent request — tools, context, plugins active
   run <prompt>       alias of ask
-  models [filter]    list models (API + local); --set <id> / --set-global <id>
+  plan <goal>        produce a plan without changing files
+  models [filter]    list models; info <id>; test <id>; --set <id>
   init               scaffold .harmus/, harmus.md, .harmusignore
   context            list markdown context files (--render to print them)
-  sessions           list saved sessions; show <id> replays one
-  plugins            list plugins; create <name> scaffolds one; run <cmd>
+  sessions           list/show/search/rename/delete/stats/resume saved sessions
+  plugins            list/info/enable/disable/validate/config/create/run
   config             show merged settings; get <key>; set <key> <value>
+  verify             run project checks (cargo, bun, pytest, go test, make)
   doctor             environment and self-test report
   version            print the version
+
+${accent("ASK OPTIONS")}
+  --plan             plan first, then execute the plan
+  --resume <id>      continue a saved session (sessions list to find one)
+  --json             emit JSONL events and a final done object
+  --no-verify        skip automatic verification after changes
+  --yes              approve destructive commands without prompting
+  --max-turns <n>    cap the agent loop for this request
 
 ${accent("MODEL")}
   --model <id>       any command accepts --model (e.g. ollama/llama3.3,
@@ -67,6 +78,8 @@ async function main(): Promise<number> {
                 case "ask":
                 case "run":
                         return await cmdAsk(rest);
+                case "plan":
+                        return await cmdAsk(["--plan-only", ...rest]);
                 case "models": {
                         if (rest[0] === "local") return await cmdModelsLocal();
                         return await cmdModels(rest);
@@ -83,6 +96,10 @@ async function main(): Promise<number> {
                         return await cmdConfig(rest);
                 case "doctor":
                         return await cmdDoctor();
+                case "verify": {
+                        const result = spawnSync(findCore(), ["verify", ...rest], { stdio: "inherit" });
+                        return result.status ?? 1;
+                }
                 case "version":
                 case "--version":
                 case "-V":

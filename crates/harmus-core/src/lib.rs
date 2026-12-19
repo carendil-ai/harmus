@@ -9,16 +9,26 @@
 //! Harmus is a product of Carendil.
 
 pub mod agent;
+pub mod compact;
 pub mod config;
 pub mod context;
+pub mod diagnostics;
+pub mod git;
 pub mod ignore;
+pub mod patch;
+pub mod plan;
+pub mod process;
 pub mod providers;
 pub mod rpc;
+pub mod security;
 pub mod session;
+pub mod symbols;
 pub mod system;
+pub mod testrunner;
 pub mod tools;
 pub mod types;
 pub mod util;
+pub mod verify;
 
 /// Core crate version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

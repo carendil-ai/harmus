@@ -15,12 +15,14 @@ harmus [command] [flags] [args]
 | `tui [args…]` | same, args passed to `harmus-tui` (`--model`, `--cwd`, initial prompt) |
 | `ask <prompt>` | one-shot agent request: full loop, tools, context, plugins |
 | `run <prompt>` | alias of `ask` |
+| `plan <prompt>` | structured plan without modifying files |
 | `models [filter]` | model catalog grouped by provider; `local` subcommand filters local |
 | `init` | scaffold `harmus.md`, `.harmus/`, `.harmusignore` |
 | `context` | list loaded markdown files with roles (`--render` prints them) |
-| `sessions` | list saved sessions; `show <id>` replays a transcript |
-| `plugins` | list plugins; `create <name>` scaffolds; `run <cmd> -- [args]` executes |
+| `sessions` | `list`, `show <id>`, `search <query>`, `resume <id>`, `rename <id> <name>`, `delete <id>`, `stats <id>` |
+| `plugins` | `list`, `info <name>`, `enable/disable <name>`, `validate [name]`, `config <name> [json]`, `create <name>`, `run <cmd> -- [args]` |
 | `config` | show merged config; `get <key>`; `set <key> <value> [--global]` |
+| `verify` | run detected checks and tests; exits 1 on failure |
 | `doctor` | environment report + offline self-test |
 | `version`, `help` | the obvious |
 
@@ -32,6 +34,22 @@ harmus [command] [flags] [args]
 | `--cwd <dir>` | working directory |
 | `--quiet` | suppress event rendering (`ask`) |
 | `--global` | operate on `~/.harmus/config.json` (`models --set`, `config set`) |
+
+## Ask and plan flags
+
+| Flag | Meaning |
+| --- | --- |
+| `--plan` | ask for a structured plan, then execute it |
+| `--plan-only` | produce a plan without running tools |
+| `--resume <id>` | continue an existing session |
+| `--no-verify` | skip automatic verification after file changes |
+| `--yes` / `-y` | approve shell commands without prompting |
+| `--max-turns <n>` | cap model turns for this run |
+| `--json` | emit JSONL events plus a final result object |
+
+Verification is reported separately from model claims. A turn that changed
+files but failed its checks reports `verified: false`; a turn with no changes
+reports `verified: null`.
 
 ## Models
 
@@ -74,11 +92,14 @@ approval in hosts that support it.
 
 ```
 harmus-core rpc                    # stdio JSON-RPC server (used by the TS CLI)
-harmus-core ask <prompt> [--model id] [--cwd dir] [--json] [--max-turns n]
+harmus-core ask <prompt> [--model id] [--cwd dir] [--json] [--max-turns n] [--resume id] [--verify]
+harmus-core plan <goal> [--model id] [--cwd dir] [--json]
+harmus-core verify [--cwd dir]
+harmus-core git [status|diff|log|branches] [--cwd dir]
 harmus-core models [--provider id]
 harmus-core tools
 harmus-core context [--cwd dir] [--render]
-harmus-core sessions [--cwd dir]
+harmus-core sessions [list|show|search|rename|delete] [--cwd dir]
 harmus-core doctor
 harmus-core version
 ```
@@ -97,11 +118,15 @@ Inside the TUI:
 | Key / command | Action |
 | --- | --- |
 | `Esc` / `Ctrl+C` | cancels a running turn; quits when idle |
+| `Enter` / `Shift+Enter` | send / insert a newline |
+| `Ctrl+P` / `Ctrl+N` | previous / next input history entry |
+| `Ctrl+O` | expand or collapse tool output |
 | `Ctrl+L` | repaint the transcript |
 | `/help` | command list |
 | `/model <id>` | switch model mid-session |
 | `/context` | list loaded context files |
-| `/status` | session, model, token usage |
+| `/status` | session, model, token usage, context percentage |
+| `/compact` | compact the conversation now |
 | `/clear` | clear the transcript view |
 | `/quit` | leave |
 

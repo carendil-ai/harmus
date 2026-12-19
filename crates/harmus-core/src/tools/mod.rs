@@ -1,9 +1,11 @@
-//! Built-in tools: the coding-agent toolset (read, write, edit, bash, glob,
-//! grep, ls), rebuilt in Rust.
+//! Built-in tools: the coding-agent toolset.
 //!
-//! Tool results are plain text for the model; errors are reported as
-//! `error: true` results so the model can recover.
+//! Filesystem tools resolve paths through the workspace guard, record
+//! changes on the session, and write atomically. Tool errors are returned
+//! as `error: true` results so the model can recover.
 
+use crate::config::Config;
+use crate::session::Session;
 use crate::types::ToolSpec;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -14,12 +16,84 @@ use std::sync::Arc;
 pub struct ToolCtx {
     /// Working directory of the session.
     pub cwd: PathBuf,
-    /// Project root (where `.harmus`/`.harmusignore` live).
+    /// Workspace root (where `.harmus`/`.harmusignore` live).
     pub root: PathBuf,
     /// Cancellation flag for the running turn.
     pub cancel: Arc<AtomicBool>,
     /// Values exposed to tools that want session identity (e.g. HARMUS_* env).
     pub env: Vec<(String, String)>,
+    /// Merged configuration.
+    pub config: Arc<Config>,
+    /// Live session, when the tool runs inside the agent loop.
+    pub session: Option<Arc<Session>>,
+}
+
+impl ToolCtx {
+    pub fn new(cwd: PathBuf, root: PathBuf) -> ToolCtx {
+        ToolCtx {
+            cwd,
+            root,
+            cancel: Arc::new(AtomicBool::new(false)),
+            env: Vec::new(),
+            config: Arc::new(Config::default()),
+            session: None,
+        }
+    }
+
+    pub fn with_session(mut self, session: Arc<Session>) -> ToolCtx {
+        self.session = Some(session);
+        self
+    }
+
+    /// Resolve a tool path and enforce the workspace boundary.
+    pub fn resolve(&self, input: &str) -> Result<PathBuf, String> {
+        crate::security::resolve_workspace_path(
+            input,
+            &self.cwd,
+            &self.root,
+            self.config.allow_outside_workspace,
+        )
+    }
+
+    /// Refuse to overwrite a file with uncommitted changes the session has
+    /// not read. `force` is the model's explicit override.
+    pub fn ensure_write_allowed(&self, path: &Path, force: bool) -> Result<(), String> {
+        if force {
+            return Ok(());
+        }
+        let Some(session) = &self.session else {
+            return Ok(());
+        };
+        if session.was_read(path) || session.was_changed(path) {
+            return Ok(());
+        }
+        if session.is_pre_dirty(path) || crate::git::is_dirty(path) {
+            return Err(format!(
+                "refusing to overwrite `{}`: it has uncommitted git changes and was not read in this session. Read it first, or pass force: true if you intend to replace the user's changes.",
+                path.display()
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn mark_read(&self, path: &Path) {
+        if let Some(session) = &self.session {
+            session.mark_read(path);
+        }
+    }
+
+    pub fn record_change(
+        &self,
+        path: &Path,
+        action: &str,
+        tool: &str,
+        before: Option<&str>,
+        after: Option<&str>,
+    ) {
+        if let Some(session) = &self.session {
+            session.record_change(path, action, tool, before, after);
+        }
+    }
 }
 
 /// Result of a tool execution.
@@ -32,10 +106,16 @@ pub struct ToolResult {
 
 impl ToolResult {
     pub fn ok(output: impl Into<String>) -> Self {
-        ToolResult { output: output.into(), error: false }
+        ToolResult {
+            output: output.into(),
+            error: false,
+        }
     }
     pub fn err(output: impl Into<String>) -> Self {
-        ToolResult { output: output.into(), error: true }
+        ToolResult {
+            output: output.into(),
+            error: true,
+        }
     }
 }
 
@@ -60,30 +140,47 @@ pub trait Tool: Send + Sync {
 pub const DEFAULT_MAX_LINES: usize = 2000;
 pub const DEFAULT_MAX_BYTES: usize = 256 * 1024;
 
+/// Names of every built-in tool.
+pub const BUILTIN_NAMES: &[&str] = &[
+    "read",
+    "write",
+    "edit",
+    "apply_patch",
+    "bash",
+    "glob",
+    "grep",
+    "ls",
+    "git",
+    "diagnostics",
+    "find_symbol",
+    "test",
+    "verify",
+    "update_plan",
+];
+
 /// All built-in tools in registry order.
 pub fn builtin_tools() -> Vec<Box<dyn Tool>> {
     vec![
         Box::new(read::ReadTool),
         Box::new(write::WriteTool),
         Box::new(edit::EditTool),
+        Box::new(apply_patch::ApplyPatchTool),
         Box::new(bash::BashTool),
         Box::new(glob::GlobTool),
         Box::new(grep::GrepTool),
         Box::new(ls::LsTool),
+        Box::new(git::GitTool),
+        Box::new(diagnostics::DiagnosticsTool),
+        Box::new(find_symbol::FindSymbolTool),
+        Box::new(test::TestTool),
+        Box::new(verify::VerifyTool),
+        Box::new(update_plan::UpdatePlanTool),
     ]
 }
 
-/// Resolve a tool input path (relative or absolute) against the cwd,
-/// forbidding escapes above the filesystem root only when the input is
-/// relative — absolute paths are honored as-is.
-pub fn resolve_path(input: &str, cwd: &Path) -> PathBuf {
-    let expanded = expand_home(input);
-    let p = PathBuf::from(&expanded);
-    if p.is_absolute() {
-        p
-    } else {
-        cwd.join(p)
-    }
+/// Whether a tool name is built in.
+pub fn is_builtin(name: &str) -> bool {
+    BUILTIN_NAMES.contains(&name)
 }
 
 /// `~` expansion for tool inputs.
@@ -97,7 +194,15 @@ pub fn expand_home(input: &str) -> String {
 
 /// Read a string input field.
 pub fn str_field(input: &Value, key: &str) -> Option<String> {
-    input.get(key).and_then(Value::as_str).map(|s| s.to_string())
+    input
+        .get(key)
+        .and_then(Value::as_str)
+        .map(|s| s.to_string())
+}
+
+/// Read a boolean input field.
+pub fn bool_field(input: &Value, key: &str) -> bool {
+    input.get(key).and_then(Value::as_bool).unwrap_or(false)
 }
 
 /// Small helper to make a JSON string schema property.
@@ -108,19 +213,82 @@ pub fn prop(desc: &str) -> Value {
 /// Pretty one-line preview of a tool input for event display.
 pub fn input_preview(name: &str, input: &Value) -> String {
     match name {
-        "read" | "write" | "edit" => str_field(input, "path").unwrap_or_default(),
+        "read" | "write" | "edit" | "diagnostics" => str_field(input, "path").unwrap_or_default(),
+        "apply_patch" => {
+            let patch = str_field(input, "patch").unwrap_or_default();
+            patch
+                .lines()
+                .find(|l| l.starts_with("+++ ") || l.starts_with("--- "))
+                .unwrap_or("patch")
+                .to_string()
+        }
         "bash" => str_field(input, "command").unwrap_or_default(),
         "glob" => str_field(input, "pattern").unwrap_or_default(),
         "grep" => str_field(input, "pattern").unwrap_or_default(),
         "ls" => str_field(input, "path").unwrap_or_default(),
+        "git" => {
+            let action = str_field(input, "action").unwrap_or_else(|| "status".into());
+            match str_field(input, "path") {
+                Some(path) => format!("{action} {path}"),
+                None => action,
+            }
+        }
+        "find_symbol" => str_field(input, "query").unwrap_or_default(),
+        "test" => str_field(input, "filter").unwrap_or_else(|| "all tests".into()),
+        "verify" => "run project checks".into(),
+        "update_plan" => {
+            let steps = input
+                .get("steps")
+                .and_then(Value::as_array)
+                .map(|s| s.len())
+                .unwrap_or(0);
+            format!("{steps} step(s)")
+        }
         _ => serde_json::to_string(input).unwrap_or_default(),
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dirty_files_require_read_or_force() {
+        let root =
+            std::env::temp_dir().join(format!("harmus-write-guard-{}", crate::util::short_id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("user.txt");
+        std::fs::write(&path, "user data").unwrap();
+        let session = Arc::new(Session::new(
+            root.clone(),
+            root.clone(),
+            "mock/echo".into(),
+            vec![],
+            "sys".into(),
+        ));
+        session.set_pre_dirty(vec![path.clone()]);
+        let ctx = ToolCtx::new(root.clone(), root.clone()).with_session(session.clone());
+
+        assert!(ctx.ensure_write_allowed(&path, false).is_err());
+        session.mark_read(&path);
+        assert!(ctx.ensure_write_allowed(&path, false).is_ok());
+        assert!(ctx.ensure_write_allowed(&path, true).is_ok());
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+pub mod apply_patch;
 pub mod bash;
+pub mod diagnostics;
 pub mod edit;
+pub mod find_symbol;
+pub mod git;
 pub mod glob;
 pub mod grep;
 pub mod ls;
 pub mod read;
+pub mod test;
+pub mod update_plan;
+pub mod verify;
 pub mod write;

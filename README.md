@@ -68,11 +68,13 @@ harmus ask "summarize this repo"   # or run a one-shot task
 
 Harmus is a coding agent that lives in your terminal. It reads, writes, and edits files, runs shell commands, searches your codebase, and keeps a transcript of every session, using whichever model you choose.
 
+For larger tasks it can plan first, apply structured patches, run the project's tests, and report whether the result is verified. Sessions survive restarts and can be resumed, searched, renamed, or deleted. Git status and diffs are tracked before and after changes so pre-existing work is not overwritten silently.
+
 It is built as three layers, each in the language best suited to the job:
 
 | Layer | Language | Role |
 | --- | --- | --- |
-| [`crates/harmus-core`](crates/harmus-core) | Rust | The agent engine: agent loop, tools (`read` `write` `edit` `bash` `glob` `grep` `ls`), sessions, markdown context loading, `.harmusignore`, model providers |
+| [`crates/harmus-core`](crates/harmus-core) | Rust | The agent engine: agent loop, planning, context compaction, verification, tools (`read` `write` `edit` `apply_patch` `bash` `glob` `grep` `ls` `git` `diagnostics` `find_symbol` `test`), sessions, markdown context loading, `.harmusignore`, model providers |
 | [`crates/harmus-tui`](crates/harmus-tui) | Rust + OpenTUI | The interactive terminal interface |
 | [`packages/harmus`](packages/harmus) | TypeScript + Bun | The `harmus` CLI: command routing, configuration, plugin runtime, model catalog |
 
@@ -190,6 +192,9 @@ export default definePlugin({
 
 ```sh
 harmus plugins create my-plugin         # scaffold .harmus/plugins/my-plugin
+harmus plugins validate my-plugin       # metadata, permissions, tool names
+harmus plugins info my-plugin           # tools, commands, config, source
+harmus plugins disable my-plugin        # hide without deleting
 harmus plugins run my-plugin-cmd -- …   # run a plugin command
 harmus ask "..."                        # the model can now call word_count
 ```
@@ -202,17 +207,32 @@ The Plugin Development SDK ships in-repo at [`packages/harmus-plugin-sdk`](packa
 | --- | --- |
 | `harmus` | Interactive TUI (OpenTUI) |
 | `harmus tui [--model id]` | Same, explicit; `--model` switches providers live |
-| `harmus ask\|run "task"` | One-shot request with the full loop, tools, and plugins |
+| `harmus ask\|run "task"` | One-shot request with the full loop, tools, and plugins (`--plan`, `--plan-only`, `--resume`, `--no-verify`, `--json`) |
+| `harmus plan "task"` | Produce a structured plan without modifying files |
+| `harmus verify` | Run detected checks and tests; exit 1 when they fail |
 | `harmus models [--set id]` | Model catalog and selection |
 | `harmus init` | Scaffold `.harmus/`, `harmus.md`, `.harmusignore` |
 | `harmus context [--render]` | Show which markdown files load, and in what order |
-| `harmus sessions [show id]` | Saved sessions and transcripts |
-| `harmus plugins [create\|run]` | Plugin management |
+| `harmus sessions [list\|show\|search\|resume\|rename\|delete]` | Saved sessions and transcripts |
+| `harmus plugins [list\|info\|enable\|disable\|validate\|config\|create\|run]` | Plugin management |
 | `harmus config [get\|set]` | Settings (`~/.harmus/config.json`, `.harmus/settings.json`) |
 | `harmus doctor` | Environment check and offline self-test |
 | `harmus version` | Print the version |
 
 Details in [docs/cli-reference.md](docs/cli-reference.md).
+
+## Safety
+
+- File tools resolve paths inside the workspace. Outside paths need
+  `security.allowOutsideWorkspace`.
+- Destructive shell commands need approval unless `security.allowDestructive`
+  is set. `git commit`, `git push`, merges, tags, and PR creation always need
+  approval; Harmus never commits or pushes on its own.
+- In non-interactive hosts, unapproved commands are refused. Pass `--yes` to
+  approve them for one run.
+- API keys are redacted from tool output and provider errors.
+- Plugins are validated before loading; invalid plugins are reported and
+  skipped.
 
 ## Development
 
@@ -220,7 +240,7 @@ Details in [docs/cli-reference.md](docs/cli-reference.md).
 git clone https://github.com/carendil-ai/harmus && cd harmus
 bun install                                  # TypeScript dependencies
 sh scripts/fetch-opentui-native.sh           # OpenTUI native library
-cd crates && cargo build && cargo test       # Rust core (21 unit tests)
+cd crates && cargo build && cargo test       # Rust core tests
 bun test                                     # TypeScript tests
 ```
 

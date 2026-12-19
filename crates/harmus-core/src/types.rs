@@ -59,7 +59,9 @@ impl ContentBlock {
             ContentBlock::ToolUse { name, input, .. } => {
                 format!("tool call `{name}` {input}")
             }
-            ContentBlock::ToolResult { content, is_error, .. } => {
+            ContentBlock::ToolResult {
+                content, is_error, ..
+            } => {
                 if is_error.unwrap_or(false) {
                     format!("tool error: {content}")
                 } else {
@@ -79,13 +81,22 @@ pub struct Message {
 
 impl Message {
     pub fn user_text(text: impl Into<String>) -> Self {
-        Message { role: Role::User, content: vec![ContentBlock::text(text)] }
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::text(text)],
+        }
     }
     pub fn user_blocks(blocks: Vec<ContentBlock>) -> Self {
-        Message { role: Role::User, content: blocks }
+        Message {
+            role: Role::User,
+            content: blocks,
+        }
     }
     pub fn assistant(content: Vec<ContentBlock>) -> Self {
-        Message { role: Role::Assistant, content }
+        Message {
+            role: Role::Assistant,
+            content,
+        }
     }
 }
 
@@ -103,6 +114,20 @@ pub struct ToolCall {
     pub id: String,
     pub name: String,
     pub input: Value,
+    /// Set when the provider sent arguments that are not valid JSON. The
+    /// agent reports this to the model instead of executing the call.
+    pub parse_error: Option<String>,
+}
+
+impl ToolCall {
+    pub fn new(id: impl Into<String>, name: impl Into<String>, input: Value) -> ToolCall {
+        ToolCall {
+            id: id.into(),
+            name: name.into(),
+            input,
+            parse_error: None,
+        }
+    }
 }
 
 /// Token usage for a request.

@@ -21,10 +21,11 @@ Harmus is deliberately split in three layers with one wire between them.
 
 ## Why this split
 
-- **The engine is Rust** (`harmus-core`). The agent loop, the seven
-  built-in tools, session persistence, markdown-context loading,
-  `.harmusignore`, and every model provider live here — small, fast, and
-  testable without any network.
+- **The engine is Rust** (`harmus-core`). The agent loop, planning,
+  context compaction, verification, the built-in tools, Git awareness,
+  session persistence, markdown-context loading, `.harmusignore`, and
+  model provider live here — small, fast, and testable without any
+  network.
 - **The interface is OpenTUI** (`harmus-tui`). It links `harmus-core`
   directly as a Rust library and runs agent turns on worker threads,
   streaming events into the OpenTUI Scrollback.
@@ -50,9 +51,14 @@ one JSON object per line.
 | `context.load` `{cwd}` | markdown files that will be injected |
 | `config.get` `{cwd}` | merged configuration |
 | `session.create` `{cwd, model?, tools?}` | new session; `tools` registers plugin tools |
-| `session.send` `{sessionId, text}` | run one request through the loop |
+| `session.resume` `{id}` | reopen a saved session with its history |
+| `session.send` `{sessionId, text, verify?}` | run one request through the loop |
+| `session.plan` `{sessionId, goal}` | plan without offering tools |
 | `session.cancel` `{sessionId}` | cancel the running request |
 | `session.list` / `session.load` | saved sessions and transcripts |
+| `session.search` / `rename` / `delete` / `summary` / `stats` | session management |
+| `provider.test` `{model?}` | provider connectivity and tool-call capability check |
+| `git.status` / `git.diff` / `git.summary` | read-only repository inspection |
 | `shutdown` | clean exit |
 
 **Core → client (notifications):** `harmus/event` carries the agent
@@ -74,9 +80,20 @@ One `session.send` request:
 3. the provider streams a response — text deltas are events;
 4. tool calls execute sequentially (built-in in Rust, plugin tools via the
    callback above); results return as tool-result blocks;
-5. the loop continues until the model produces no tool calls, or the
-   turn cap (`maxTurns`, default 48) is hit;
-6. every message is appended to the JSONL transcript as it happens.
+5. repeated identical calls and the turn cap (`maxTurns`, default 48)
+   stop runaway loops; cancellation is checked between calls and while a
+   shell command runs;
+6. every message is appended to the JSONL transcript as it happens;
+7. when the estimated history exceeds the compaction threshold, older
+   messages are replaced by a summary while recent messages, the task
+   summary, and the system prompt are preserved;
+8. if verification is requested and files changed, project checks run and
+   the result is attached to the turn — the CLI never reports an
+   unverified change as verified.
+
+Planning mode uses the same provider without tools: the goal goes in, a
+JSON plan comes out, and the plan is stored on the session. `update_plan`
+lets the model revise it during execution.
 
 ## Model providers
 
@@ -107,10 +124,16 @@ license files shipped inside the downloaded archive.
 ## Sessions
 
 `.harmus/sessions/<timestamp>-<id>.jsonl` — a header record
-(`type: session`, model, cwd, product), then every message as
-`type: message` records with full content blocks. `harmus sessions show
-<id>` replays a transcript; `harmus-core ask` prints the live stream the
-same way the TUI would.
+(`type: session`, model, cwd, product), then append-only records:
+`message`, `usage`, `plan`, `compact`, `meta` (rename), and `summary`.
+Older transcripts remain readable because every new record type is
+additive.
+
+`harmus sessions` lists, shows, searches, resumes, renames, and deletes
+transcripts. Resuming loads the recorded messages and plan, restores the
+usage counters, and continues appending to the same file. Session
+transcripts are excluded from Git status summaries because they are
+Harmus state, not user changes.
 
 ## Design lineage
 

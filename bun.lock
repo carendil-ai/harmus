@@ -1,0 +1,40 @@
+{
+  "lockfileVersion": 2,
+  "configVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "harmus-monorepo",
+      "devDependencies": {
+        "bun-types": "1.3.14",
+        "typescript": "5.9.3",
+      },
+    },
+    "packages/harmus": {
+      "name": "@carendil-ai/harmus",
+      "version": "0.2.0",
+      "bin": {
+        "harmus": "src/bin.ts",
+      },
+      "dependencies": {
+        "@carendil-ai/harmus-plugin-sdk": "workspace:0.2.0",
+      },
+    },
+    "packages/harmus-plugin-sdk": {
+      "name": "@carendil-ai/harmus-plugin-sdk",
+      "version": "0.2.0",
+    },
+  },
+  "packages": {
+    "@carendil-ai/harmus": ["@carendil-ai/harmus@workspace:packages/harmus"],
+
+    "@carendil-ai/harmus-plugin-sdk": ["@carendil-ai/harmus-plugin-sdk@workspace:packages/harmus-plugin-sdk"],
+
+    "@types/node": ["@types/node@26.6.12", "", { "dependencies": { "undici-types": "~8.9.0" } }, "sha512-h66s0eBOU3ft10iH445vz5xkINr7pxStqYUwrKDsTPlSFX8cpr95NvPL7//EXRZSWHAS5lhQMp+sRWO5a3teXg=="],
+
+    "bun-types": ["bun-types@1.3.14", "", { "dependencies": { "@types/node": "*" } }, "sha512-4N0ig0fEomHt5R0KCFWjovxow98rIoRwKolrYdCcknNwMekCXRnWEUvgu5soYV8QXtVsrUD8B95MBOZGPvr6KQ=="],
+
+    "typescript": ["typescript@5.9.3", "", { "bin": { "tsc": "bin/tsc", "tsserver": "bin/tsserver" } }, "sha512-jl1vZzPDinLr9eUt3J/t7V6FgNEw9QjvBPdysz9KfQDD41fQrC2Y4vKQdiaUpFT4bXlb1RHhLpp8wtm6M5TgSw=="],
+
+    "undici-types": ["undici-types@8.9.0", "", {}, "sha512-KTDyRTYX8sWmKXAikPHHSyc63CRPETMctyjKFupcC6OBLXT3xsN0e9aF7m+mIXutFWpUXuedtowG7iLOzp0kQg=="],
+  }
+}

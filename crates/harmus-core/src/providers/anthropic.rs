@@ -4,30 +4,52 @@ use super::*;
 use crate::types::{ContentBlock, ModelInfo, Usage};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 pub struct AnthropicProvider {
     pub base_url: String,
     pub api_key: Option<String>,
     pub model: String,
+    pub timeout: Duration,
+    pub tools_enabled: bool,
 }
 
 impl AnthropicProvider {
-    pub fn new(base_url: String, api_key: Option<String>, model: String) -> Self {
-        AnthropicProvider { base_url, api_key, model }
+    pub fn new(
+        base_url: String,
+        api_key: Option<String>,
+        model: String,
+        timeout: Duration,
+        tools_enabled: bool,
+    ) -> Self {
+        AnthropicProvider {
+            base_url,
+            api_key,
+            model,
+            timeout,
+            tools_enabled,
+        }
     }
 
     fn key(&self) -> Result<String, String> {
-        self.api_key
-            .clone()
-            .ok_or_else(|| "missing API key: set ANTHROPIC_API_KEY (or HARMUS_ANTHROPIC_API_KEY)".to_string())
+        self.api_key.clone().ok_or_else(|| {
+            "missing API key: set ANTHROPIC_API_KEY (or HARMUS_ANTHROPIC_API_KEY)".to_string()
+        })
     }
 }
 
 fn content_to_anthropic(block: &ContentBlock) -> Value {
     match block {
         ContentBlock::Text { text } => json!({ "type": "text", "text": text }),
-        ContentBlock::ToolUse { id, name, input } => json!({ "type": "tool_use", "id": id, "name": name, "input": input }),
-        ContentBlock::ToolResult { tool_use_id, content, is_error, .. } => json!({
+        ContentBlock::ToolUse { id, name, input } => {
+            json!({ "type": "tool_use", "id": id, "name": name, "input": input })
+        }
+        ContentBlock::ToolResult {
+            tool_use_id,
+            content,
+            is_error,
+            ..
+        } => json!({
             "type": "tool_result",
             "tool_use_id": tool_use_id,
             "content": content,
@@ -46,8 +68,15 @@ impl Provider for AnthropicProvider {
 
     fn list_models(&self) -> Result<Vec<ModelInfo>, String> {
         let key = self.key()?;
-        let url = format!("{}/v1/models?limit=100", self.base_url.trim_end_matches('/'));
-        let resp = http().get(&url).set("x-api-key", &key).set("anthropic-version", "2023-06-01").call();
+        let url = format!(
+            "{}/v1/models?limit=100",
+            self.base_url.trim_end_matches('/')
+        );
+        let resp = http_with_timeout(Duration::from_secs(8))
+            .get(&url)
+            .set("x-api-key", &key)
+            .set("anthropic-version", "2023-06-01")
+            .call();
         match resp {
             Ok(resp) => {
                 let body: Value = resp.into_json().map_err(|e| e.to_string())?;
@@ -74,7 +103,11 @@ impl Provider for AnthropicProvider {
                 }
                 Ok(out)
             }
-            Err(_) => Ok(super::catalog_models("anthropic", &self.base_url, ProviderKind::Api)),
+            Err(_) => Ok(super::catalog_models(
+                "anthropic",
+                &self.base_url,
+                ProviderKind::Api,
+            )),
         }
     }
 
@@ -92,33 +125,36 @@ impl Provider for AnthropicProvider {
             .iter()
             .map(|m| json!({ "role": m.role.to_string(), "content": m.content.iter().map(content_to_anthropic).collect::<Vec<_>>() }))
             .collect();
-        let tools: Vec<Value> = req.tools.iter().map(|t| {
-            json!({ "name": t.name, "description": t.description, "input_schema": t.input_schema })
-        })
-        .collect();
+        let tools: Vec<Value> = if self.tools_enabled {
+            req.tools
+                .iter()
+                .map(|t| json!({ "name": t.name, "description": t.description, "input_schema": t.input_schema }))
+                .collect()
+        } else {
+            Vec::new()
+        };
 
-        let body = json!({
+        let mut body = json!({
             "model": self.model,
             "max_tokens": req.max_tokens,
             "system": req.system,
             "messages": messages,
-            "tools": tools,
             "stream": true,
         });
-
-        let response = http()
-            .post(&url)
-            .set("x-api-key", &key)
-            .set("anthropic-version", "2023-06-01")
-            .set("content-type", "application/json")
-            .send_json(body)
-            .map_err(|e| super::http_error("anthropic", e))?;
-
-        if !response.status().to_string().starts_with('2') {
-            let status = response.status();
-            let err_body: String = response.into_string().unwrap_or_default();
-            return Err(format!("anthropic error {status}: {}", crate::util::truncate_str(&err_body, 2000)));
+        if !tools.is_empty() {
+            body["tools"] = json!(tools);
         }
+
+        let agent = http_with_timeout(self.timeout);
+        let response = super::send_with_retry("anthropic", cancel, || {
+            agent
+                .post(&url)
+                .set("x-api-key", &key)
+                .set("anthropic-version", "2023-06-01")
+                .set("content-type", "application/json")
+                .send_json(body.clone())
+                .map_err(Box::new)
+        })?;
 
         let reader = std::io::BufReader::new(response.into_reader());
         let mut turn = AssistantTurn::default();
@@ -140,33 +176,61 @@ impl Provider for AnthropicProvider {
                 "content_block_start" => {
                     let block = v.get("content_block").cloned().unwrap_or(Value::Null);
                     if block.get("type").and_then(Value::as_str) == Some("tool_use") {
-                        tool_id = block.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
-                        tool_name = block.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
+                        tool_id = block
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        tool_name = block
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
                         tool_json.clear();
                     }
                 }
                 "content_block_delta" => {
                     let delta = v.get("delta").cloned().unwrap_or(Value::Null);
-                    match delta.get("type").and_then(Value::as_str).unwrap_or_default() {
+                    match delta
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                    {
                         "text_delta" => {
-                            let text = delta.get("text").and_then(Value::as_str).unwrap_or_default().to_string();
+                            let text = delta
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string();
                             turn.text.push_str(&text);
                             emit(StreamEvent::TextDelta(text));
                         }
                         "input_json_delta" => {
-                            tool_json.push_str(delta.get("partial_json").and_then(Value::as_str).unwrap_or_default());
+                            tool_json.push_str(
+                                delta
+                                    .get("partial_json")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default(),
+                            );
                         }
                         _ => {}
                     }
                 }
                 "content_block_stop" => {
                     if !tool_name.is_empty() {
-                        let input: Value = serde_json::from_str(&tool_json).unwrap_or(json!({}));
-                        turn.tool_calls.push(crate::types::ToolCall {
-                            id: tool_id.clone(),
-                            name: tool_name.clone(),
-                            input,
-                        });
+                        match super::parse_tool_arguments(&tool_json) {
+                            Ok(input) => turn.tool_calls.push(crate::types::ToolCall::new(
+                                tool_id.clone(),
+                                tool_name.clone(),
+                                input,
+                            )),
+                            Err(e) => turn.tool_calls.push(crate::types::ToolCall {
+                                id: tool_id.clone(),
+                                name: tool_name.clone(),
+                                input: json!({}),
+                                parse_error: Some(e),
+                            }),
+                        }
                         tool_name.clear();
                         tool_json.clear();
                     }
@@ -179,17 +243,32 @@ impl Provider for AnthropicProvider {
                     turn.usage.input_tokens = usage;
                 }
                 "message_delta" => {
-                    let usage = v.pointer("/usage/output_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    let usage = v
+                        .pointer("/usage/output_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
                     turn.usage.output_tokens = usage;
                 }
                 "error" => {
-                    let msg = v.pointer("/error/message").and_then(Value::as_str).unwrap_or("stream error");
-                    return Err(format!("anthropic stream error: {msg}"));
+                    let msg = v
+                        .pointer("/error/message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("stream error");
+                    return Err(format!(
+                        "anthropic stream error: {}",
+                        crate::security::redact_secrets(msg)
+                    ));
                 }
                 _ => {}
             }
         }
-        emit(StreamEvent::Usage(Usage { input_tokens: turn.usage.input_tokens, output_tokens: turn.usage.output_tokens }));
+        if turn.text.is_empty() && turn.tool_calls.is_empty() && turn.usage.input_tokens == 0 {
+            return Err(super::incomplete_stream("anthropic"));
+        }
+        emit(StreamEvent::Usage(Usage {
+            input_tokens: turn.usage.input_tokens,
+            output_tokens: turn.usage.output_tokens,
+        }));
         Ok(turn)
     }
 }
